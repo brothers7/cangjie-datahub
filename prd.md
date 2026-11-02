@@ -60,6 +60,7 @@
    - 约束公理：维度组合规则、非法搭配拦截、指标值域约束
    - 层级关系：父指标、子指标、指标归属关系
    > 特性：支持**从数据库元数据自动抽取，自动生成图谱本体**；支持人工二次编辑修正图谱内容。
+   > 存储：图谱本体（节点/边/规则）存储于 **Neo4j 图数据库**（社区版），表节点以元数据表 ID 镜像入图，多跳血缘与口径约束遍历走原生图查询。
 
 3. **互联网检索**
    - 检索行业基准、对标数据、政策规则
@@ -149,12 +150,12 @@
 5. 分区信息、数据更新时间
 
 #### 3.2.4 自动构建知识图谱规则
-扫描完成后，自动抽取实体与关系，写入知识图谱：
+扫描完成后，自动抽取实体与关系，写入知识图谱（**Neo4j 图数据库存储**，表节点与元数据表以同一 ID 跨库对齐）：
 1. **表实体**：表名、业务名称、表描述、分层（DWD/DWS/ADS自动识别）
 2. **字段实体**：字段名、类型、注释；自动区分**指标字段（度量）** / **维度字段**
     - 度量（指标）：金额、数量、次数、比率等可聚合字段，自动生成聚合函数（sum/count/avg）
     - 维度：地区、时间、渠道、产品、用户类型等分组字段
-3. **关系实体**：表与表关联关系、指标归属哪个表、指标所属业务域
+3. **关系实体**：表与表关联关系、指标归属哪个表、指标所属业务域、指标合并/父子派生关系
 4. **指标自动生成**：基于字段注释+字段名，自动生成指标名称、默认口径、数据类型、统计粒度
 
 > 自动生成图谱**允许人工复核、编辑、删除**：
@@ -557,13 +558,14 @@ ETL 任务开发从对话模块拆出，独立为「自动化建模」一级模�
 
 ### 4.5 运维与可观测性
 - **Schema 迁移**：Alembic 管理数据库结构变更（baseline 自现有模型打平，后续变更走 revision）；过渡期保留 `_migrate_columns` 兼容老部署，但 BOOLEAN 等默认值按方言生成、失败以 warning 级别汇总输出，不再静默吞错
-- **健康检查**：`/api/healthz`（liveness 浅检查）与 `/api/readyz`（readiness 深检查：DB SELECT 1 + Qdrant 可达性）；docker compose 各服务配置 healthcheck 并按 service_healthy 串联启动顺序
+- **健康检查**：`/api/healthz`（liveness 浅检查）与 `/api/readyz`（readiness 深检查：DB SELECT 1 + Neo4j 可达性 + Qdrant 可达性；Neo4j 为图谱主链路，不可达即整体 503，Qdrant 降级不阻断）；docker compose 各服务配置 healthcheck 并按 service_healthy 串联启动顺序
 - **请求追踪**：中间件生成/透传 X-Request-ID，注入日志记录并回写响应头，一次 SSE 问答的全链路日志可按 ID 串联；全局异常与 AppError 处理器记录 exception 堆栈
 - **告警通道**：可配置 `ALERT_WEBHOOK_URL`，LLM 调用失败率超阈值、调度任务失败、扫描失败等事件推送告警；LLM 配置页/日志页对近窗口失败率超阈值的配置显示告警徽标
 - **时区可配**：调度引擎/扫描/cron 使用 `APP_TZ`（默认 Asia/Shanghai），容器经 TZ 环境变量对齐
 - **优雅停机**：收到 SIGTERM 先停止接纳新任务，有界等待在跑扫描/调度任务完成后再退出
 - **调度补偿**：进程停机错过的 cron 时点，启动后在补偿窗口内（默认 24 小时）回补生成运行实例，仍受依赖与双重闸门约束
 - **镜像基线**：依赖锁定（uv.lock / package-lock + npm ci），第三方镜像固定 minor 版本，多阶段构建剔除编译工具链
+- **图谱备份**：知识图谱提供 `migrate dump` 命令导出 JSON 快照（迁移/备份/回退通用），与 Neo4j 数据卷（neo4j_data）备份互补；切换/升级前后各导出一次留档
 
 ## 5 验收标准
 1. 管理员可录入数据库连接并测试连通性，支持主流数仓类型
@@ -604,7 +606,7 @@ ETL 任务开发从对话模块拆出，独立为「自动化建模」一级模�
 
 ## 6 落地技术栈（按实际实现口径）
 - 记忆：自研记忆/反思管线（画像、习惯、报表模板沉淀）+ Qdrant 向量召回 + PostgreSQL/SQLite
-- 知识图谱：自研关系型语义模型（SQLAlchemy：表/字段/指标/维度节点 + 血缘/约束边）+ 自研规则引擎做约束校验（功能对标 OWL/SHACL 的语义校验目标，未引入 RDF 栈）
+- 知识图谱：**Neo4j 图数据库（5.26 community）**存储语义本体——表/指标/维度节点 + 血缘/约束/合并/派生边，自研规则引擎做约束校验（功能对标 OWL/SHACL 的语义校验目标，未引入 RDF 栈）；表节点以 `meta_tables.id` 镜像入图实现跨库对齐；RDB→Neo4j 迁移/备份/回退由内置 `migrate` 工具（dump/import/verify）承担
 - 元数据抽取：SQLAlchemy 连接器 + information_schema/方言元数据查询，扫描即建图
 - LLM 网关：协议适配器（OpenAI / Anthropic），独立抽象层，场景路由 + 用量观测
 - 联网检索：Tavily Search API
@@ -617,4 +619,4 @@ ETL 任务开发从对话模块拆出，独立为「自动化建模」一级模�
 - 自定义 Skill：zip 包清单（skill.yaml）+ Prompt 模板 / Python 沙箱（受限子进程，超时与资源限制，静态黑名单扫描 + 运行时路径围栏）
 - 可视化：ECharts自动渲染、报表自动排版
 - 推理：可插拔LLM，支持OpenAI、Anthropic标准接口
-- 部署：Docker Compose（PostgreSQL + Qdrant + backend + frontend/nginx），Alembic 管理 schema 迁移，镜像非 root 运行、版本锁定、多阶段构建
+- 部署：Docker Compose（PostgreSQL + Neo4j + Qdrant + backend + frontend/nginx），Alembic 管理 schema 迁移，镜像非 root 运行、版本锁定、多阶段构建

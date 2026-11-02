@@ -28,6 +28,7 @@ dependencies = [
     "cryptography>=42.0",
     "apscheduler>=3.10",
     "qdrant-client>=1.9",
+    "neo4j>=5.20",
     "python-multipart>=0.0.9",
     "pyyaml>=6.0",
 ]
@@ -50,6 +51,7 @@ all-db = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    "testcontainers[neo4j]>=4.7",
 ]
 
 [tool.pytest.ini_options]
@@ -57,4 +59,4 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 
 [tool.uv]
-dev-dependencies = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+dev-dependencies = ["pytest>=8.0", "pytest-asyncio>=0.23", "testcontainers[neo4j]>=4.7"]

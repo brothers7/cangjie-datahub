@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     qdrant_api_key: str = ""
     tavily_api_key: str = ""
 
+    # Neo4j 图数据库（知识图谱语义本体存储，问答主链路）
+    neo4j_url: str = "bolt://localhost:7687"
+    neo4j_user: str = "neo4j"
+    neo4j_password: str = "neo4j_dev_pw"
+    neo4j_database: str = ""  # 空 = 默认库（社区版仅一个库）
+
     # 演示库
     demo_db_enabled: bool = True
     demo_db_path: str = "./local/ecom_demo.db"
@@ -105,6 +111,8 @@ def validate_production_config(s: Settings | None = None) -> None:
     if not s.secret_encryption_key.strip():
         problems.append("SECRET_ENCRYPTION_KEY 未配置（base64 编码的 32 字节密钥），"
                         "生产环境不允许由 jwt_secret 派生主密钥")
+    if s.neo4j_password in ("", "neo4j_dev_pw", "neo4j", "password"):
+        problems.append("NEO4J_PASSWORD 为空或弱口令，生产环境必须替换为强口令")
     if not problems:
         return
     detail = "\n".join(f"  - {p}" for p in problems)

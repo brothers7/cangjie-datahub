@@ -27,6 +27,26 @@ services:
     networks: [data_agent_net]
     restart: unless-stopped
 
+  neo4j:
+    # 知识图谱语义本体存储（问答主链路）。固定 minor 版本，升级时改这里并回归验证。
+    image: neo4j:5.26-community
+    container_name: da_neo4j
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-neo4j_dev_pw}
+      # 社区版资源收紧：演示/中小规模足够，避免默认堆内存吃掉宿主机
+      NEO4J_server_memory_heap_initial__size: ${NEO4J_HEAP:-512m}
+      NEO4J_server_memory_heap_max__size: ${NEO4J_HEAP:-512m}
+      NEO4J_server_memory_pagecache_size: ${NEO4J_PAGECACHE:-256m}
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:7474 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [data_agent_net]
+    restart: unless-stopped
+
   backend:
     build:
       context: .
@@ -36,6 +56,9 @@ services:
     environment:
       APP_DB_URL: postgresql+asyncpg://${POSTGRES_USER:-data_agent}:${POSTGRES_PASSWORD:-data_agent_pg_pw}@postgres:5432/${POSTGRES_DB:-data_agent}
       QDRANT_URL: http://qdrant:6333
+      NEO4J_URL: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4j_dev_pw}
       DEMO_DB_PATH: /app/demo_data/ecom_demo.db
       TZ: ${APP_TZ:-Asia/Shanghai}
     ports:
@@ -45,10 +68,12 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      neo4j:
+        condition: service_healthy
       qdrant:
         condition: service_started
     healthcheck:
-      # readiness：探测 DB + Qdrant（Qdrant 不可达仅降级标注，不影响整体）
+      # readiness：探测 DB + Neo4j + Qdrant（Neo4j 不可达即 503；Qdrant 仅降级标注）
       test: ["CMD-SHELL", "curl -fsS http://localhost:9000/api/readyz || exit 1"]
       interval: 10s
       timeout: 5s
@@ -75,6 +100,7 @@ services:
 volumes:
   pg_data:
   qdrant_data:
+  neo4j_data:
   demo_data:
 
 networks:

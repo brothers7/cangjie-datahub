@@ -162,8 +162,17 @@ class TestProductionConfigEnforcement:
         from app.core.config import Settings, validate_production_config
         s = Settings(app_env="production",
                      jwt_secret="prod-" + uuid.uuid4().hex,
-                     secret_encryption_key=base64.b64encode(b"k" * 32).decode())
+                     secret_encryption_key=base64.b64encode(b"k" * 32).decode(),
+                     neo4j_password="neo4j-prod-" + uuid.uuid4().hex)
         validate_production_config(s)  # 不抛错即通过
+
+    def test_production_rejects_weak_neo4j_password(self):
+        from app.core.config import Settings, validate_production_config
+        s = Settings(app_env="production",
+                     jwt_secret="prod-" + uuid.uuid4().hex,
+                     secret_encryption_key=base64.b64encode(b"k" * 32).decode())
+        with pytest.raises(RuntimeError, match="NEO4J_PASSWORD"):
+            validate_production_config(s)
 
     def test_non_production_warns_but_does_not_raise(self, caplog):
         from app.core.config import Settings, validate_production_config

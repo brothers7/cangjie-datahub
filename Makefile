@@ -1,4 +1,4 @@
-.PHONY: up down logs ps build rebuild backend-shell test seed-docs
+.PHONY: up down logs ps build rebuild backend-shell test seed-docs migrate-kg test-neo4j neo4j-shell
 
 # 首次运行：没有 .env 则先从示例复制（含默认值，生产环境务必改密钥）
 .env:
@@ -35,3 +35,15 @@ test:
 # 重建演示库（清空后重新生成并重扫图谱）
 reseed-demo:
 	docker compose exec backend python -m app.bootstrap --reseed-demo
+
+# 知识图谱迁移工具（RDB → Neo4j）：dump / import / verify，详见 docs/deployment.md
+migrate-kg:
+	docker compose exec backend python -m app.kg.migrate $(CMD)
+
+# 本地跑依赖 Neo4j 的 KG 测试（需 Docker 守护进程可用，testcontainers 自动起 neo4j:5.26-community）
+test-neo4j:
+	cd backend && uv run pytest -q -m neo4j
+
+# 打开 Neo4j Cypher shell
+neo4j-shell:
+	docker compose exec neo4j cypher-shell -u neo4j -p $${NEO4J_PASSWORD:-neo4j_dev_pw}

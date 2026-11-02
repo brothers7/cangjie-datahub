@@ -21,11 +21,23 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
+from datetime import datetime, timezone
 from typing import Any
 
-from app.db.models.metadata import SourceKind  # noqa: F401  # codec 区与 DTO 默认值使用
+from app.db.models.metadata import SourceKind
 from app.kg.dto import (KgDimensionDTO, KgEdgeDTO, KgMetricDTO, KgRuleDTO, KgTableDTO)
-from app.kg.types import (EdgeType, MetricStatus, RuleType)
+from app.kg.types import (DimensionType, EdgeType, EntityType, MetricStatus,
+                          RuleSeverity, RuleType)
+
+__all__ = [
+    "KgStore", "KgDuplicateError", "KgConflictError",
+    "metric_to_props", "metric_from_node", "dimension_to_props", "dimension_from_node",
+    "edge_to_rel_props", "edge_from_rel", "rule_to_props", "rule_from_node",
+    # 实现所需类型在此 re-export，实现者勿改动本导入区
+    "uuid", "datetime", "timezone", "SourceKind", "DimensionType", "EntityType",
+    "RuleSeverity",
+]
 
 logger = logging.getLogger(__name__)
 

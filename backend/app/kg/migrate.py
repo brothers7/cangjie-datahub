@@ -234,6 +234,9 @@ async def cmd_import(in_file: str, dry_run: bool, to_rdb: bool) -> int:
     if dry_run:
         print(f"dry-run：将导入 {summary}（未写入）")
         return 0
+    # 先确保唯一约束/索引存在（独立使用本工具时不依赖应用 bootstrap）
+    from app.db.neo4j import init_constraints
+    await init_constraints()
     result = await get_kg().import_graph(data)
     print(f"import 完成（MERGE 幂等，可重跑）：{result}")
     return 0

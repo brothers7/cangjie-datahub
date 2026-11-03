@@ -11,7 +11,8 @@
 | `JWT_SECRET` | 随机 >= 32 字符强密钥，例如 `openssl rand -hex 32` |
 | `SECRET_ENCRYPTION_KEY` | base64 编码的 32 字节主密钥：`python -c "import base64,os;print(base64.b64encode(os.urandom(32)).decode())"` |
 | `POSTGRES_PASSWORD` | 数据库口令；注意 `APP_DB_URL` 中的口令要同步修改 |
-| `APP_ENV` | 设为 `production`：弱密钥（默认 `JWT_SECRET`、空 `SECRET_ENCRYPTION_KEY`）将**拒绝启动** |
+| `NEO4J_PASSWORD` | 图数据库（知识图谱存储）口令；`APP_ENV=production` 下空值/弱口令（含默认值 `neo4j_dev_pw`）将**拒绝启动** |
+| `APP_ENV` | 设为 `production`：弱密钥（默认 `JWT_SECRET`、空 `SECRET_ENCRYPTION_KEY`、弱 `NEO4J_PASSWORD`）将**拒绝启动** |
 | `DEFAULT_ADMIN_PASSWORD` | 首次登录后立即在"用户管理"界面修改管理员密码 |
 
 建议同时检查：`LOGIN_MAX_FAILS` / `LOGIN_LOCK_MINUTES`（登录限流）、`ALERT_WEBHOOK_URL`（失败告警）。
@@ -29,6 +30,8 @@ docker compose up -d --build
 - 后端 API 文档：http://localhost:9000/docs
 - 健康检查：`curl http://localhost:9000/api/readyz`（compose 已配置为 backend 的 healthcheck，frontend 等 backend healthy 后才启动）
 
+compose 启动五个服务：`postgres` / `neo4j` / `qdrant` / `backend` / `frontend`。其中只有 backend、frontend 映射宿主机端口；Neo4j 的 Bolt（7687）与 HTTP（7474）端口仅在容器网络内可达，排障用 `make neo4j-shell` 进容器内 cypher-shell。Neo4j 内存可用 `.env` 的 `NEO4J_HEAP`（默认 512m）与 `NEO4J_PAGECACHE`（默认 256m）调整（社区版资源收紧，演示/中小规模足够）。
+
 镜像以非 root 用户运行（后端 `appuser`，前端 `nginxinc/nginx-unprivileged` 官方非 root 镜像）。
 
 ## 3. 反向代理与 TLS
@@ -42,11 +45,12 @@ docker compose up -d --build
 
 ## 4. 数据卷与备份
 
-compose 定义了三个命名卷，**全部需要纳入备份**：
+compose 定义了四个命名卷，**全部需要纳入备份**：
 
 | 卷 | 内容 | 备份建议 |
 | --- | --- | --- |
 | `pg_data` | 应用库（用户、配置、任务、审计……全部业务数据） | `docker compose exec postgres pg_dump -U data_agent data_agent > backup-$(date +%F).sql`，每日 + 异地 |
+| `neo4j_data` | 知识图谱语义本体（指标/维度/规则/JOIN 关系，Neo4j 存储） | 打包卷目录快照；叠加 KG 迁移窗口的 `migrate dump` JSON 留档（见 §5「KG 迁移」，dump 读取 RDB 旧表，仅迁移窗口内有效）。自动构建部分可由元数据重扫重建，人工登记的口径只能靠备份恢复 |
 | `qdrant_data` | 向量索引（语义记忆/指标召回） | 可直接打包卷目录；丢失也可由元数据重扫重建，优先级低于 pg_data |
 | `demo_data` | 演示 SQLite 库 | 一般无需备份，`make reseed-demo` 可重建 |
 

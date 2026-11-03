@@ -115,21 +115,38 @@
 
 > 统一指标口径、公式、聚合方式、粒度、别名与物理表字段映射，JOIN 关系和指标维度约束接入候选表排序、SQL 上下文及语义校验。
 
-实现：`backend/app/kg/`（`builder.py` 构建、`service.py` 查询服务、`validator.py` 规则引擎），存储为关系型模型（`db/models/kg.py`）。
+实现：`backend/app/kg/`（`builder.py` 构建、`service.py` 查询服务、`validator.py` 规则引擎、`store.py` 领域存取层），存储为 **Neo4j 5.26 community** 图数据库（连接管理/约束索引见 `db/neo4j.py`）。
 
-### 1. 语义模型
+### 1. 图模型（Neo4j schema）
 
-- **节点**：表、字段、指标、维度。指标登记业务口径：定义、计算公式、聚合方式、粒度、单位、别名；维度登记取值范围与字段映射。
-- **边**：字段属于表、指标落在表、维度映射字段、表间 `TABLE_JOIN`、指标-维度 `ALLOWED`/`FORBIDDEN` 约束。
-- **自动构建**：元数据扫描时自动生成图谱——采样值画像（distinct 比率）区分指标列与维度列；表名分层前缀推断 ODS→DWD→DWS→ADS 血缘。人工编辑的口径在重扫后保留，不被覆盖。
+- **四类节点**：`KgMetric`（指标：业务口径、计算公式、聚合方式、粒度、单位、别名）、`KgDimension`（维度：取值示例、类型、别名）、`KgTable`（表镜像）、`KgValidationRule`（校验规则）。
+- **七种关系**：`METRIC_ON_TABLE`（指标落在表）、`DIM_ON_TABLE`（维度映射表字段，边带 `column_id`/`column_name` 属性）、`METRIC_DIM_ALLOWED` / `METRIC_DIM_FORBIDDEN`（指标×维度白/黑名单约束）、`METRIC_PARENT`（指标父子派生）、`MERGED_INTO`（合并墓碑指向保留指标）、`TABLE_JOIN`（表间 JOIN，边带 `left_key`/`right_key`/`join_type`/`inferred` 属性）。
+- **表节点镜像入图**：`KgTable.id` 直接复用 `meta_tables.id` 的 UUID 字符串（跨库对齐、无映射表）；元数据扫描写 RDB 后同步 `MERGE` 镜像，删数据源时 `DETACH DELETE` 清理。指标/维度节点沿用"图谱保留、人工废弃"语义，不随元数据删除。
+- **伪边真化**：旧实现里维度上的 `related_columns` JSON 字段改为真实的 `DIM_ON_TABLE` 边（DTO 装配时回填原结构，消费方零改动）；指标的 `merged_into_id` 自引用列改为 `MERGED_INTO` 边。
+- **Neo4j 属性限制适配**：不支持嵌套 JSON——aliases/value_examples/edited_fields 存原生字符串数组、value_range 存数值数组、TABLE_JOIN 属性拍平为标量、`rule_config` 序列化为 JSON 字符串（编解码集中在 `store.py` 的 codec 区，不泄漏到调用方）。
+- **自动构建**：元数据扫描时自动生成图谱——采样值画像（distinct 比率）区分指标列与维度列；表名分层前缀推断 ODS→DWD→DWS→ADS 血缘。人工编辑的口径在重扫后保留，不被覆盖（墓碑保护：builder 先按物理列/name 查到已有实体并过墓碑判定再决定写不写，绝不按 name 盲 MERGE 复活已废弃指标）。
 - **校验规则**：内置 + 自定义规则（如"指标必须有公式"），阻断/告警两级，支持批量校验报告。
 
-### 2. 语义如何进入问数链路
+### 2. store 领域存取层（换引擎不换接口）
+
+- `store.py` 对上层只暴露领域 API、不暴露裸 Cypher；写入统一走 MERGE + UNWIND 批量（禁止逐边单条 MERGE 的性能红线）。
+- **接口不变**：`service.py` 的函数签名与返回 dataclass（Candidate/LinkedEntities/TableCandidate/JoinHint/Violation）保持不变，ORM 对象换成同名属性 DTO；orchestrator/entity_linker/table_qa/etl 等调用点与前端 REST/SSE `kg_match` payload 零改动。service 双参分工：图数据出 Neo4j，time 列等物理元数据仍出 RDB。
+- **ID 统一 UUID 字符串**：指标/维度/规则沿用迁移前 kg_* 表主键，跨库 join 零映射。
+- **关系去重**：社区版无关系唯一约束——唯一约束只建在四类节点的 id 上（另有 name/status/table_id/datasource_id 索引，启动时由 `init_constraints()` 幂等创建）；建边一律 MERGE，批量场景先取 known-set 做内存差集再 UNWIND 一批 MERGE。
+- **权限过滤**：可见数据源 → 表 → 节点 → 边的收窄在 Cypher 内完成（admin 全量 / 空集短路 / IN 列表三分支）。
+- **跨库联查两段式**：治理/建模的"RDB 实体 × KG 边"联查 = 各库分查 + 内存按 id join（如 TABLE_JOIN 连通集走 `connected_table_ids` 一条 Cypher），禁止全量拉一边。
+
+### 3. 语义如何进入问数链路
 
 - **候选表排序**：KG 约束参与召回打分——指标-维度 ALLOWED 边加权、FORBIDDEN 边剔除、JOIN 邻接表限缩组合空间。
 - **SQL 上下文**：命中指标的口径卡（口径/公式/聚合/粒度/可查表）注入生成 prompt，LLM 按登记口径写 SQL 而不是自由发挥。
 - **语义校验**：`validator.py` 在生成前后双向校验——不可达的指标×维度组合直接拦截，防止"口径上不存在"的查询被执行。
 - **库表答疑**：`skills/table_qa.py` 把命中表的详情、字段、JOIN 边、血缘候选（按命名推断并明确标注"推断"）组装成上下文，元数据缺失时明示"暂无注释"而非编造。
+
+### 4. RDB → Neo4j 迁移与回退
+
+- 一次性搬迁工具 `python -m app.kg.migrate`（`kg/migrate.py`）：`dump`（RDB kg_* 四表 → JSON，兼作切换前备份）→ `import`（UNWIND 分批 MERGE 幂等、可重跑、支持 `--dry-run`）→ `verify`（RDB 计数 vs Neo4j 计数对账，差异非零退出码非 0）。对账通过后由 Alembic 迁移删除旧四表（完整升级流程见 [deployment.md](deployment.md)「KG 迁移」）。
+- **回退路径**：`alembic downgrade` 重建四表 + `migrate import --to-rdb`（默认从 Neo4j 全量导出写回关系表，也可用 dump 备份文件），再回滚代码镜像。
 
 ---
 
@@ -139,7 +156,7 @@
 
 ### 1. 技术底座
 
-- **后端**：FastAPI 全异步 + SQLAlchemy 2.0 async（SQLite/PG）+ Alembic 迁移；APScheduler 驱动定时扫描与调度 tick。
+- **后端**：FastAPI 全异步 + SQLAlchemy 2.0 async（SQLite/PG）+ Neo4j 5.26（知识图谱）+ Alembic 迁移；APScheduler 驱动定时扫描与调度 tick。
 - **前端**：React 18 + TS + Vite + zustand + ECharts；自研 i18n（中/英）；路由级代码分割（ECharts 605KB 移出首屏）。
 - **连接器**（`connectors/registry.py`）：MySQL、PostgreSQL、ClickHouse、Hive、Spark SQL、Doris、StarRocks、SQLite 八种，统一 `Connector` 抽象（方言转译、标识符引号、只读会话、超时、采样画像）。
 
@@ -163,5 +180,5 @@
 
 ### 4. 生产化
 
-- 部署：Docker Compose（PG + Qdrant + backend + nginx 前端），多阶段非 root 镜像、依赖锁定、`/api/healthz` + `/api/readyz` 健康检查、X-Request-ID 链路日志、告警 webhook、优雅停机。
+- 部署：Docker Compose（PG + Neo4j + Qdrant + backend + nginx 前端），多阶段非 root 镜像、依赖锁定、`/api/healthz` + `/api/readyz` 健康检查、X-Request-ID 链路日志、告警 webhook、优雅停机。
 - 质量：后端 336 项 pytest + 前端 52 项 vitest + CI（pytest / tsc / build / docker build / ruff）门禁。

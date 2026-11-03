@@ -8,8 +8,9 @@ import pytest
 
 from app.agent import router_agent
 from app.agent.skills import etl, table_qa
-from app.db.models import (CustomSkill, DataSource, DbType, KgMetric, MetaColumn, MetaTable,
-                           MetricStatus, SkillStatus, SkillType, SourceKind, TableLayer)
+from app.db.models import (CustomSkill, DataSource, DbType, MetaColumn, MetaTable,
+                           SkillStatus, SkillType, SourceKind, TableLayer)
+from app.kg.types import MetricStatus
 from app.services import azkaban as azk
 from app.services import custom_skills as cs
 
@@ -85,6 +86,7 @@ class TestRouting:
 
 # ================= 库表答疑 =================
 
+@pytest.mark.neo4j
 class TestTableQa:
     async def test_context_with_matched_table(self, session):
         ds = _ds()
@@ -163,6 +165,7 @@ class TestEtlValidate:
         etl.validate_design(d, set(), "hive", "汇总")
         assert any("${ds}" in w for w in d.warnings)
 
+    @pytest.mark.neo4j
     async def test_etl_design_without_llm(self, session):
         """LLM 不可用时仍返回源表推荐 + 明确告警，不崩溃。"""
         ds = _ds()
@@ -268,35 +271,34 @@ class TestSkillSandbox:
 
 # ================= 指标口径问答 / 指标查表引导（PRD 3.3-7） =================
 
+@pytest.mark.neo4j
 class TestMetricQa:
-    async def _seed_metric(self, session, ds, t1):
+    async def _seed_metric(self, kg_store, ds, t1):
         import uuid as _uuid
-        m = KgMetric(name=f"GMV_{_uuid.uuid4().hex[:6]}", aliases=["销售额", "成交额"],
-                     business_def="含税成交总金额（不含退款）",
-                     formula="SUM(gmv)", agg_function="sum", unit="元",
-                     period_grain="day", business_domain="交易",
-                     table_id=t1.id, status=MetricStatus.ACTIVE,
-                     source=SourceKind.MANUAL)
-        session.add(m)
-        await session.commit()
-        return m
+        return await kg_store.create_metric({
+            "name": f"GMV_{_uuid.uuid4().hex[:6]}", "aliases": ["销售额", "成交额"],
+            "business_def": "含税成交总金额（不含退款）",
+            "formula": "SUM(gmv)", "agg_function": "sum", "unit": "元",
+            "period_grain": "day", "business_domain": "交易",
+            "table_id": str(t1.id), "status": MetricStatus.ACTIVE,
+            "source": SourceKind.MANUAL})
 
-    async def test_match_metrics_by_alias(self, session):
+    async def test_match_metrics_by_alias(self, session, kg_store):
         ds = _ds()
         session.add(ds)
         await session.flush()
         t1, _ = await _seed_tables(session, ds)
-        await self._seed_metric(session, ds, t1)
+        await self._seed_metric(kg_store, ds, t1)
         hits = await table_qa.match_metrics(session, ds.id, "销售额的口径是什么")
         assert len(hits) == 1 and hits[0].aliases[0] == "销售额"
         assert not await table_qa.match_metrics(session, ds.id, "今天的天气怎么样")
 
-    async def test_metric_card_content(self, session):
+    async def test_metric_card_content(self, session, kg_store):
         ds = _ds()
         session.add(ds)
         await session.flush()
         t1, _ = await _seed_tables(session, ds)
-        m = await self._seed_metric(session, ds, t1)
+        m = await self._seed_metric(kg_store, ds, t1)
         cards = await table_qa.metric_cards(session, [m])
         c = cards[0]
         assert c["business_def"] == "含税成交总金额（不含退款）"
@@ -305,27 +307,26 @@ class TestMetricQa:
         assert c["tables"][0]["name"] == "dws_trade_daily"
         assert c["tables"][0]["layer"] == "dws"
 
-    async def test_context_has_metric_section(self, session):
+    async def test_context_has_metric_section(self, session, kg_store):
         ds = _ds()
         session.add(ds)
         await session.flush()
         t1, _ = await _seed_tables(session, ds)
-        await self._seed_metric(session, ds, t1)
+        await self._seed_metric(kg_store, ds, t1)
         ctx, matched, cards = await table_qa.build_context(session, ds.id, "销售额的口径是什么")
         assert "命中指标（口径卡" in ctx
         assert "含税成交总金额" in ctx and "SUM(gmv)" in ctx
         assert "可查表" in ctx and "dws_trade_daily" in ctx
         assert cards and cards[0]["aliases"][0] == "销售额"
 
-    async def test_answer_yields_cards(self, session, monkeypatch):
+    async def test_answer_yields_cards(self, session, kg_store, monkeypatch):
         """口径问答：LLM 流式回答 + 口径卡随流产出；未登记口径时上下文如实标注。"""
         ds = _ds()
         session.add(ds)
         await session.flush()
         t1, _ = await _seed_tables(session, ds)
-        m = await self._seed_metric(session, ds, t1)
-        m.business_def, m.formula = "", ""   # 口径未登记
-        await session.commit()
+        m = await self._seed_metric(kg_store, ds, t1)
+        await kg_store.update_metric(m.id, {"business_def": "", "formula": ""})  # 口径未登记
 
         from app.llm.types import StreamChunk
         class G:

@@ -39,7 +39,7 @@ async def _seed_tables(session, ds):
         MetaColumn(table_id=t2.id, column_name="channel_id", data_type="string",
                    comment="渠道ID", semantic_role="dimension"),
     ])
-    await session.commit()
+    await session.flush()   # 同会话可见即可；commit 会落库污染后续用例
     return t1, t2
 
 
@@ -113,7 +113,7 @@ class TestTableQa:
     async def test_empty_datasource(self, session, neo4j_url):
         ds = _ds()
         session.add(ds)
-        await session.commit()
+        await session.flush()
         ctx, matched, _ = await table_qa.build_context(session, ds.id, "任意问题")
         assert ctx == "" and matched == []
 
@@ -273,15 +273,16 @@ class TestSkillSandbox:
 
 @pytest.mark.neo4j
 class TestMetricQa:
-    async def _seed_metric(self, kg_store, ds, t1):
+    async def _seed_metric(self, kg_store, ds, t1, **overrides):
         import uuid as _uuid
-        return await kg_store.create_metric({
-            "name": f"GMV_{_uuid.uuid4().hex[:6]}", "aliases": ["销售额", "成交额"],
-            "business_def": "含税成交总金额（不含退款）",
-            "formula": "SUM(gmv)", "agg_function": "sum", "unit": "元",
-            "period_grain": "day", "business_domain": "交易",
-            "table_id": str(t1.id), "status": MetricStatus.ACTIVE,
-            "source": SourceKind.MANUAL})
+        props = {"name": f"GMV_{_uuid.uuid4().hex[:6]}", "aliases": ["销售额", "成交额"],
+                 "business_def": "含税成交总金额（不含退款）",
+                 "formula": "SUM(gmv)", "agg_function": "sum", "unit": "元",
+                 "period_grain": "day", "business_domain": "交易",
+                 "table_id": str(t1.id), "status": MetricStatus.ACTIVE,
+                 "source": SourceKind.MANUAL}
+        props.update(overrides)
+        return await kg_store.create_metric(props)
 
     async def test_match_metrics_by_alias(self, session, kg_store):
         ds = _ds()
@@ -325,8 +326,8 @@ class TestMetricQa:
         session.add(ds)
         await session.flush()
         t1, _ = await _seed_tables(session, ds)
-        m = await self._seed_metric(kg_store, ds, t1)
-        await kg_store.update_metric(m.id, {"business_def": "", "formula": ""})  # 口径未登记
+        m = await self._seed_metric(kg_store, ds, t1,
+                                    business_def="", formula="")   # 口径未登记
 
         from app.llm.types import StreamChunk
         class G:

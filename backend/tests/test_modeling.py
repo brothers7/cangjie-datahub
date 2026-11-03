@@ -94,7 +94,7 @@ class TestEtlAgentDegrade:
         session.add(t)
         await session.flush()
         session.add(MetaColumn(table_id=t.id, column_name="dt", data_type="string"))
-        await session.commit()
+        await session.flush()
 
         ctx = FakeCtx()
         design = await etl.etl_design(session=session, question="新建一张按天汇总GMV的表",

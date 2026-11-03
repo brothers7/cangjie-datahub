@@ -8,11 +8,11 @@ import zipfile
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete as sa_delete, select
 
 from app.core.security import hash_password
 from app.db.models import (AuditLog, DataSource, DatasourcePermission, DbType, EtlTask,
-                           MetaTable, Role, SourceKind, TableLayer, User)
+                           GovernanceRun, MetaTable, Role, SourceKind, TableLayer, User)
 from app.kg.dto import KgEdgeDTO
 from app.kg.types import DimensionType, EdgeType, EntityType, MetricStatus
 from app.services import custom_skills as cs
@@ -188,8 +188,10 @@ class TestGovernanceNarrowing:
 
         tbl_a, tbl_b = f"ads_x_{tag}_a", f"ads_x_{tag}_b"
         task_a, task_b = f"任务A-{tag}", f"任务B-{tag}"
-        committed.add(MetaTable(datasource_id=ds_a.id, table_name=tbl_a, layer=TableLayer.ADS))
-        committed.add(MetaTable(datasource_id=ds_b.id, table_name=tbl_b, layer=TableLayer.ADS))
+        t_a = MetaTable(datasource_id=ds_a.id, table_name=tbl_a, layer=TableLayer.ADS)
+        t_b = MetaTable(datasource_id=ds_b.id, table_name=tbl_b, layer=TableLayer.ADS)
+        committed.add(t_a)
+        committed.add(t_b)
         ta = EtlTask(user_id=owner.id, datasource_id=ds_a.id, name=task_a,
                      target_table=tbl_a, layer="ads", etl_sql="SELECT * FROM ods_a")
         tb = EtlTask(user_id=owner.id, datasource_id=ds_b.id, name=task_b,
@@ -216,6 +218,21 @@ class TestGovernanceNarrowing:
         objects = {f["object"] for f in r.json()["findings"]}
         assert task_a in objects and task_b in objects
         assert tbl_a in objects and tbl_b in objects
+
+        # 手动按依赖序清理：夹具逆序 delete 会被 flush 按 ORM 依赖重排，
+        # 对无 relationship 的外键（etl_tasks.datasource_id）顺序无保证，
+        # 整体回滚会让数据源残留污染后续用例
+        for stmt in (
+            sa_delete(GovernanceRun).where(GovernanceRun.user_id.in_([admin.id, viewer.id])),
+            sa_delete(EtlTask).where(EtlTask.id.in_([ta.id, tb.id])),
+            sa_delete(MetaTable).where(MetaTable.id.in_([t_a.id, t_b.id])),
+            sa_delete(DatasourcePermission).where(DatasourcePermission.id == perm.id),
+            sa_delete(DataSource).where(DataSource.id.in_([ds_a.id, ds_b.id])),
+            sa_delete(User).where(User.id.in_([admin.id, viewer.id, owner.id])),
+        ):
+            await committed.execute(stmt)
+        await committed.commit()
+        committed._test_created.clear()   # 行已手动删除，夹具清理空转即可
 
 
 # ================= 3. KG 接口权限收窄 =================

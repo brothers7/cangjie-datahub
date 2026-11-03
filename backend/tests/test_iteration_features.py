@@ -533,7 +533,7 @@ class TestTableQaLineage:
                             ("ods_trade_raw", TableLayer.ODS),
                             ("dws_user_daily", TableLayer.DWS)]:
             session.add(MetaTable(datasource_id=ds.id, table_name=name, layer=layer))
-        await session.commit()
+        await session.flush()
 
         ctx, matched, _ = await table_qa.build_context(session, ds.id,
                                                        "dws_trade_daily 是干嘛的")
@@ -554,7 +554,7 @@ class TestTableQaLineage:
         await session.flush()
         session.add(MetaTable(datasource_id=ds.id, table_name="dim_channel",
                               layer=TableLayer.DIM, comment="渠道"))
-        await session.commit()
+        await session.flush()
         ctx, matched, _ = await table_qa.build_context(session, ds.id,
                                                        "dim_channel 是干嘛的")
         assert matched == ["dim_channel"]

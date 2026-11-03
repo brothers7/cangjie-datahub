@@ -28,6 +28,9 @@ os.environ.setdefault("DEMO_DB_PATH", str(_TEST_DB_DIR / "demo.db"))
 os.environ.setdefault("BOOTSTRAP_CREATE_ALL", "true")
 os.environ.setdefault("QDRANT_URL", "http://127.0.0.1:1")  # 测试不连向量库
 os.environ.setdefault("TAVILY_API_KEY", "")
+# 未标记 neo4j 的用例若意外触图：快速失败（连接拒绝），而非默认地址超时悬挂。
+# 标记用例由 neo4j_url 夹具把 settings 改指到真实测试实例。
+os.environ.setdefault("NEO4J_URL", "bolt://127.0.0.1:1")
 
 
 def _assert_isolated_db() -> None:
@@ -117,3 +120,79 @@ async def committed(engine):
 @pytest.fixture
 def uid() -> callable:
     return uuid.uuid4
+
+
+# ==================== Neo4j（知识图谱存储）====================
+# KG 迁移 Neo4j 后，图谱相关用例（含 scanner/governance 等间接触图的链路）
+# 统一打 @pytest.mark.neo4j：有 NEO4J_TEST_URI（CI）直连，否则 testcontainers
+# 自动拉起 neo4j:5.26-community；两者都没有则跳过（不视为失败）。
+# 注意：neo4j AsyncDriver 绑定单一事件循环，整个测试会话共享一个 loop
+# （pyproject 的 asyncio_default_*_loop_scope=session），驱动单例才安全。
+
+def _bind_neo4j(uri: str, user: str, password: str) -> None:
+    """把全局 settings 指向测试实例（get_driver 首次调用时才读，此刻改仍生效）。"""
+    from app.core.config import settings
+
+    settings.neo4j_url = uri
+    settings.neo4j_user = user
+    settings.neo4j_password = password
+
+
+@pytest.fixture(scope="session")
+async def neo4j_url(_env):
+    """测试用 Neo4j 实例地址；不可用时为 None（标记用例将 skip）。"""
+    uri = os.environ.get("NEO4J_TEST_URI")
+    if uri:
+        _bind_neo4j(uri, os.environ.get("NEO4J_TEST_USER", "neo4j"),
+                    os.environ.get("NEO4J_TEST_PASSWORD", "neo4j"))
+        from app.db.neo4j import init_constraints
+        await init_constraints()
+        yield uri
+        return
+    try:
+        import docker
+
+        docker.from_env().ping()
+    except Exception:
+        yield None
+        return
+    try:
+        from testcontainers.community.neo4j import Neo4jContainer
+    except ImportError:  # 旧版包路径
+        try:
+            from testcontainers.neo4j import Neo4jContainer
+        except ImportError:
+            yield None
+            return
+    password = "neo4j_test_pw"
+    container = Neo4jContainer("neo4j:5.26-community", password=password)
+    container.start()
+    try:
+        _bind_neo4j(container.get_connection_url(), "neo4j", password)
+        from app.db.neo4j import init_constraints
+        await init_constraints()
+        yield container.get_connection_url()
+    finally:
+        container.stop()
+
+
+@pytest.fixture(autouse=True)
+async def _kg_isolation(request):
+    """neo4j 标记用例：每个用例前清空全图（用例间隔离）；无实例则跳过。"""
+    if request.node.get_closest_marker("neo4j") is None:
+        return
+    if request.getfixturevalue("neo4j_url") is None:
+        pytest.skip("无可用 Neo4j：设置 NEO4J_TEST_URI 或启动 Docker（testcontainers 自动拉起）")
+    from app.db.neo4j import get_kg
+
+    await get_kg().clear_all()
+
+
+@pytest.fixture
+async def kg_store(neo4j_url):
+    """图谱领域存取入口（图已被 _kg_isolation 清空）。配合 @pytest.mark.neo4j 使用。"""
+    if neo4j_url is None:
+        pytest.skip("无可用 Neo4j：设置 NEO4J_TEST_URI 或启动 Docker")
+    from app.db.neo4j import get_kg
+
+    return get_kg()

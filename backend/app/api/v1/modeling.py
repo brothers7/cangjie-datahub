@@ -18,9 +18,10 @@ from app.agent.skills.table_qa import match_tables
 from app.api.deps import accessible_datasource_ids, get_current_user
 from app.core.errors import PermissionDenied, ValidationError
 from app.core.utils import like_contains
-from app.db.models import (EdgeType, EtlTask, EtlTaskStatus, KgEdge, MetaColumn, MetaTable,
+from app.db.models import (EtlTask, EtlTaskStatus, MetaColumn, MetaTable,
                            Role, TableLayer)
 from app.db.models.llm import LlmScene
+from app.db.neo4j import get_kg
 from app.db.session import get_db
 from app.llm.gateway import gateway
 from app.llm.types import ChatMessage
@@ -59,15 +60,11 @@ async def overview(db: AsyncSession = Depends(get_db), user=Depends(get_current_
             uncommented += 1
 
     table_ids = [t.id for t in tables]
-    # 孤岛表：没有任何 TABLE_JOIN 边
+    # 孤岛表：没有任何 TABLE_JOIN 边（连通集走 Neo4j 一条 Cypher + 内存 join）
     connected: set = set()
     if table_ids:
-        for e in (await db.execute(
-                select(KgEdge).where(KgEdge.edge_type == EdgeType.TABLE_JOIN,
-                                     KgEdge.src_id.in_(table_ids)))).scalars():
-            connected.add(e.src_id)
-            connected.add(e.dst_id)
-    isolated = [t.table_name for t in tables if t.id not in connected
+        connected = await get_kg().connected_table_ids([str(t) for t in table_ids])
+    isolated = [t.table_name for t in tables if str(t.id) not in connected
                 and t.layer not in (TableLayer.ODS, TableLayer.DIM)]
 
     # 有表无任务：ADS/DWS 表没有任何本地任务声明它为源或目标

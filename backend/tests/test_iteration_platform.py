@@ -77,10 +77,20 @@ class TestAlembicBaseline:
 
         eng = sa.create_engine(f"sqlite:///{db_path}")
         try:
-            version = eng.connect().execute(sa.text("SELECT version_num FROM alembic_version")).scalar()
+            row = eng.connect().execute(sa.text("SELECT version_num FROM alembic_version")).scalar()
         finally:
             eng.dispose()
-        assert version == "0001_baseline"
+        # head 随 revision 增加而推进（新增迁移时同步更新此断言）
+        assert row == "0002_drop_kg_tables"
+        # 老库带的 kg_* 四表在 0002 被 drop（KG 已迁移 Neo4j）
+        eng = sa.create_engine(f"sqlite:///{db_path}")
+        try:
+            tables = {r[0] for r in eng.connect().execute(
+                sa.text("SELECT name FROM sqlite_master WHERE type='table'"))}
+        finally:
+            eng.dispose()
+        assert not {"kg_metrics", "kg_dimensions", "kg_edges",
+                    "kg_validation_rules"} & tables
 
 
 class TestMigrateColumnsDialect:

@@ -56,7 +56,13 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# neo4j AsyncDriver 绑定单一事件循环：全测试会话共享一个 loop，驱动单例才安全
+asyncio_default_test_loop_scope = "session"
+asyncio_default_fixture_loop_scope = "session"
 testpaths = ["tests"]
+markers = [
+    "neo4j: 需要 Neo4j 图数据库的用例（无 NEO4J_TEST_URI 且无 Docker 时自动跳过）",
+]
 
 [tool.uv]
 dev-dependencies = ["pytest>=8.0", "pytest-asyncio>=0.23", "testcontainers[neo4j]>=4.7"]

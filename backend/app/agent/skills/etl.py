@@ -15,9 +15,11 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 
 from app.agent.skills.base import skill
-from app.db.models import KgDimension, KgMetric, MetaColumn, MetaTable, MetricStatus
+from app.db.models import MetaColumn, MetaTable
 from app.db.models.llm import LlmScene
+from app.db.neo4j import get_kg
 from app.kg import service as kg_service
+from app.kg.types import MetricStatus
 from app.llm.gateway import gateway
 from app.llm.types import ChatMessage
 
@@ -101,15 +103,17 @@ class EtlDesign:
 async def _recommend_sources(session, question: str, datasource_id) -> list[dict]:
     """源表推荐：KG 指标/维度反查 + 表名/注释模糊命中，附推荐理由。"""
     out: dict[str, dict] = {}
-    linked = await kg_service.link_entities(session, question, datasource_id)
+    kg = get_kg()
+    linked = await kg_service.link_entities(
+        kg, question, str(datasource_id) if datasource_id else None)
     metric_names: dict[str, list[str]] = {}
     for c in linked.metrics[:8]:
-        m = await session.get(KgMetric, uuid.UUID(c.id))
+        m = await kg.get_metric(c.id)
         if m and m.table_id:
             metric_names.setdefault(str(m.table_id), []).append(m.name)
     dim_tables: dict[str, list[str]] = {}
     for c in linked.dimensions[:8]:
-        d = await session.get(KgDimension, uuid.UUID(c.id))
+        d = await kg.get_dimension(c.id)
         for rel in (d.related_columns or []) if d else []:
             if rel.get("table_id"):
                 dim_tables.setdefault(rel["table_id"], []).append(d.name)
@@ -117,7 +121,7 @@ async def _recommend_sources(session, question: str, datasource_id) -> list[dict
     cand_ids = set(metric_names) | set(dim_tables)
     if cand_ids:
         cands = await kg_service.resolve_tables(
-            session,
+            kg, session,
             [str(m) for m in [c.id for c in linked.metrics[:8]]],
             [c.id for c in linked.dimensions[:8]])
         score = {c.table_id: c.score for c in cands}
@@ -175,9 +179,8 @@ async def _source_context(session, sources: list[dict], datasource_id) -> str:
             lines.append(ln)
         parts.append("\n".join(lines))
     # KG 指标口径（供聚合对齐）
-    mets = (await session.execute(
-        select(KgMetric).where(KgMetric.status == MetricStatus.ACTIVE,
-                               KgMetric.table_id.in_([t.id for t in tables])))).scalars().all()
+    mets = await get_kg().list_metrics(status=MetricStatus.ACTIVE,
+                                       table_ids=[str(t.id) for t in tables])
     if mets:
         parts.append("\n### 相关指标口径（聚合方式必须遵守）")
         for m in mets[:15]:

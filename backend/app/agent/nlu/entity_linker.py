@@ -4,14 +4,14 @@ from __future__ import annotations
 import json
 import logging
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.memory import long_term
 from app.agent.nlu.time_parser import parse_time_range
-from app.db.models import KgMetric, MetaTable, MetricStatus
 from app.db.models.llm import LlmScene
+from app.db.neo4j import get_kg
 from app.kg.service import Candidate, LinkedEntities, get_metric_details, link_entities
+from app.kg.types import MetricStatus
 from app.llm.gateway import gateway
 from app.llm.types import ChatMessage
 
@@ -35,7 +35,8 @@ async def link(session: AsyncSession, question: str, datasource_id,
     except Exception as e:
         logger.debug("vector link skipped: %s", e)
 
-    linked = await link_entities(session, question, datasource_id,
+    linked = await link_entities(get_kg(), question,
+                                 str(datasource_id) if datasource_id else None,
                                  extra_metric_texts=vector_hits)
 
     # 已确认指标（多轮 confirm 续跑）直接置高置信
@@ -45,26 +46,26 @@ async def link(session: AsyncSession, question: str, datasource_id,
             if c.id in confirm_set:
                 c.confidence = 1.0
         if not any(c.id in confirm_set for c in linked.metrics):
-            for m in await get_metric_details(session, confirmed_metric_ids):
+            for m in await get_metric_details(get_kg(), confirmed_metric_ids):
                 linked.metrics.append(Candidate("metric", str(m.id), m.name, 1.0,
                                                 {"why": "用户已确认"}))
 
     # LLM 兜底：规则+向量都没匹配到指标时
     if not linked.metrics:
-        linked = await _llm_assist(session, question, datasource_id, linked,
+        linked = await _llm_assist(question, datasource_id, linked,
                                    override_config_id=override_config_id)
 
     time_range = parse_time_range(question)
     return linked, time_range
 
 
-async def _llm_assist(session: AsyncSession, question: str, datasource_id,
+async def _llm_assist(question: str, datasource_id,
                       linked: LinkedEntities, override_config_id: str | None = None) -> LinkedEntities:
     try:
-        metric_ids = await _active_metric_ids(session, datasource_id)
+        metric_ids = await _active_metric_ids(datasource_id)
         if not metric_ids:
             return linked
-        metrics = await get_metric_details(session, metric_ids[:60])
+        metrics = await get_metric_details(get_kg(), metric_ids[:60])
         lines = [f"{m.id}|{m.name}（别名:{','.join((m.aliases or [])[:4])}）" for m in metrics]
         resp = await gateway.chat(LlmScene.ENTITY_LINK_ASSIST,
                                   [ChatMessage("user", LINK_PROMPT.format(
@@ -73,7 +74,7 @@ async def _llm_assist(session: AsyncSession, question: str, datasource_id,
         start, end = resp.text.find("{"), resp.text.rfind("}")
         data = json.loads(resp.text[start:end + 1])
         ids = [str(x) for x in data.get("metric_ids", [])][:5]
-        for m in await get_metric_details(session, ids):
+        for m in await get_metric_details(get_kg(), ids):
             linked.metrics.append(Candidate("metric", str(m.id), m.name, 0.75,
                                             {"why": "LLM辅助识别"}))
     except Exception as e:
@@ -81,9 +82,8 @@ async def _llm_assist(session: AsyncSession, question: str, datasource_id,
     return linked
 
 
-async def _active_metric_ids(session, datasource_id) -> list[str]:
-    q = select(KgMetric.id).where(KgMetric.status == MetricStatus.ACTIVE)
-    if datasource_id:
-        q = q.where(KgMetric.table_id.in_(
-            select(MetaTable.id).where(MetaTable.datasource_id == datasource_id)))
-    return [str(x) for x in (await session.execute(q)).scalars()]
+async def _active_metric_ids(datasource_id) -> list[str]:
+    rows = await get_kg().list_metrics(
+        status=MetricStatus.ACTIVE,
+        datasource_id=str(datasource_id) if datasource_id else None)
+    return [m.id for m in rows]

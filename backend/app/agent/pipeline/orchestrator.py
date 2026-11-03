@@ -34,6 +34,7 @@ from app.core.errors import AppError, LLMError
 from app.db.models import (AuditLog, Conversation, CustomSkill, DataSource, DatasourcePermission,
                            MaskingRule, Message, MetaColumn, MetaTable, Role, SkillStatus, SkillType, User)
 from app.db.models.base import utcnow
+from app.db.neo4j import get_kg
 from app.db.session import get_session_factory
 from app.kg import service as kg_service
 from app.llm.types import ChatMessage
@@ -231,18 +232,18 @@ async def _pipeline_body(ctx: PipelineContext) -> None:
     st = ctx.step("validation")
     async with get_session_factory()() as session:
         metric_rows = await kg_service.get_metric_details(
-            session, [c.id for c in ctx.linked.metrics])
+            get_kg(), [c.id for c in ctx.linked.metrics])
         dim_rows = await kg_service.get_dimension_details(
-            session, [c.id for c in ctx.linked.dimensions])
+            get_kg(), [c.id for c in ctx.linked.dimensions])
         # 同词干兄弟指标：命中的指标可能挂在提供不了该维度的表上
         # （「订单量」命中 ads 日汇总表，而问题要按地区拆分）
         metric_rows = await kg_service.expand_metric_siblings(
-            session, metric_rows, dim_rows)
+            get_kg(), metric_rows, dim_rows)
         # 按已链接维度收窄指标：别名（如 gmv）会同时命中多张表上的同名指标，
         # 不收窄会因个别指标不兼容该维度而整条链路被约束拦截
         candidate_names = "、".join(m.name for m in metric_rows[:5])
         metric_rows, dropped_rows = await kg_service.filter_metrics_for_dims(
-            session, metric_rows, dim_rows)
+            get_kg(), session, metric_rows, dim_rows)
         if dropped_rows:
             keep = {str(m.id) for m in metric_rows}
             ctx.linked.metrics = [c for c in ctx.linked.metrics if c.id in keep]
@@ -256,7 +257,7 @@ async def _pipeline_body(ctx: PipelineContext) -> None:
                 "也无法通过表关联取得。请改用其它指标，或联系管理员补充表关系",
                 code="KG_DIM_UNREACHABLE")
         ctx.metric_rows, ctx.dim_rows = metric_rows, dim_rows
-        ctx.violations = await kg_service.check_constraints(session, metric_rows, dim_rows)
+        ctx.violations = await kg_service.check_constraints(get_kg(), metric_rows, dim_rows)
         # 物理列名预取：{metric_id: column_name}
         col_ids = {str(m.id): m.column_id for m in metric_rows if m.column_id}
         if col_ids:
@@ -280,7 +281,7 @@ async def _pipeline_body(ctx: PipelineContext) -> None:
         # 用 metric_rows 而不是 linked.metrics：口径收窄/兄弟扩张改的是前者，
         # 拿过期的链接结果去路由会漏掉新补进来的候选指标所在的表。
         candidates = await kg_service.resolve_tables(
-            session, [str(m.id) for m in ctx.metric_rows],
+            get_kg(), session, [str(m.id) for m in ctx.metric_rows],
             [c.id for c in ctx.linked.dimensions],
             need_time=ctx.intent in TIME_SERIES_INTENTS)
         if not candidates:
@@ -298,7 +299,7 @@ async def _pipeline_body(ctx: PipelineContext) -> None:
         # 星型/雪花模型里维度落在维表上时，退回该维度在维表上的列名
         # （SQL 会按 JOIN 提示连过去，结果集里仍是这个名字）。
         join_reach = set()
-        for h in await kg_service.get_join_hints(session, [ctx.table.table_id]):
+        for h in await kg_service.get_join_hints(get_kg(), session, [ctx.table.table_id]):
             join_reach.add(h.right_table)
         for d in ctx.dim_rows:
             best = None
@@ -521,10 +522,8 @@ async def _skill_snapshot(session, ctx: PipelineContext) -> dict:
     tables = (await session.execute(
         select(MetaTable).where(MetaTable.datasource_id == ctx.datasource.id)
         .order_by(MetaTable.layer, MetaTable.table_name).limit(200))).scalars().all()
-    from app.db.models import KgMetric, MetricStatus
-    metrics = (await session.execute(
-        select(KgMetric).where(KgMetric.status == MetricStatus.ACTIVE).limit(200))
-    ).scalars().all()
+    from app.kg.types import MetricStatus
+    metrics = await get_kg().list_metrics(status=MetricStatus.ACTIVE, limit=200)
     return {
         "question": ctx.rewritten,
         "datasource": {"name": ctx.datasource.name, "db_type": ctx.datasource.db_type.value},
@@ -583,7 +582,7 @@ async def _generate_and_query(ctx: PipelineContext) -> None:
     async with get_session_factory()() as session:
         # metric_context 内部会带上目标表的 JOIN 提示（跨表维度靠它落地物理列）
         kg_ctx = await kg_service.metric_context(
-            session, ctx.metric_rows,
+            get_kg(), session, ctx.metric_rows,
             await session.get(MetaTable, _uuid(ctx.table.table_id)), ctx.dim_rows)
 
     # 缓存快查

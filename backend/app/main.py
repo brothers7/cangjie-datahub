@@ -62,6 +62,9 @@ async def lifespan(app: FastAPI):
     # 关闭应用库引擎连接池（await dispose，不残留）
     from app.bootstrap import dispose_app_engine
     await dispose_app_engine()
+    # 关闭 Neo4j 驱动连接池
+    from app.db.neo4j import close_driver
+    await close_driver()
 
 
 def create_app() -> FastAPI:
@@ -122,6 +125,8 @@ def create_app() -> FastAPI:
         """readiness：探测关键依赖。
 
         - DB（必选）：SELECT 1 失败 → 整体 503
+        - Neo4j（必选，图谱是问答主链路：口径校验/表路由都依赖它）：
+          不可达 → 整体 503（不走 Qdrant 的降级模式）
         - Qdrant（可选增强组件，仅承载语义记忆/指标向量索引，主链路有降级路径）：
           不可达只标注 degraded，不影响整体状态码
         """
@@ -137,6 +142,9 @@ def create_app() -> FastAPI:
         except Exception as e:
             checks["db"] = f"error: {type(e).__name__}: {e}"[:200]
 
+        from app.db import neo4j as neo4j_mod
+        checks["neo4j"] = "ok" if await neo4j_mod.ping() else "error: ping failed"
+
         try:
             import httpx
             headers = {}
@@ -150,13 +158,15 @@ def create_app() -> FastAPI:
             checks["qdrant"] = f"degraded: {type(e).__name__}"[:200]
 
         db_ok = checks["db"] == "ok"
-        if not db_ok:
+        neo4j_ok = checks["neo4j"] == "ok"
+        hard_ok = db_ok and neo4j_ok
+        if not hard_ok:
             status = "error"
         elif checks["qdrant"] != "ok":
             status = "degraded"
         else:
             status = "ok"
-        return JSONResponse(status_code=200 if db_ok else 503,
+        return JSONResponse(status_code=200 if hard_ok else 503,
                             content={"status": status, "checks": checks})
 
     return app

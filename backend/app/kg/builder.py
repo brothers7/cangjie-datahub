@@ -1,19 +1,27 @@
-"""知识图谱自动构建：元数据 → 指标/维度/边 实体（PRD 3.2.4）。"""
+"""知识图谱自动构建：元数据 → 指标/维度/边 实体（PRD 3.2.4）。
+
+Neo4j 迁移后：物理元数据（meta_tables/meta_columns）仍写 RDB，
+图谱实体与边全部经 KgStore 写 Neo4j。关键不变量：
+- 墓碑不复活：column 匹配先行 + is_tombstoned 跳过，绝不靠 MERGE name 盲建
+- 建边批量：全表边攒一批按 edge_type 分组 UNWIND MERGE（批次数 ≤ 边类型数）
+- 维度 related_columns 不再落节点字段，真身是 DIM_ON_TABLE 边（回填由 store 读侧负责）
+"""
 from __future__ import annotations
 
 import logging
 import re
 import uuid
 
-from sqlalchemy import or_ as _or_
 from sqlalchemy import select
 
 from app.connectors.base import ColumnMeta, TableMeta
-from app.db.models import (DimensionType, EdgeType, EntityType, KgDimension, KgEdge, KgMetric,
-                          MetaColumn, MetaTable, SemanticRole, SourceKind)
+from app.db.models import MetaColumn, MetaTable, SemanticRole, SourceKind
 from app.db.models.metadata import TableLayer
 from app.kg import classifier as clf
+from app.kg.dto import KgEdgeDTO
 from app.kg.merger import apply_auto_merge, is_fully_protected, is_tombstoned
+from app.kg.store import KgDuplicateError, KgStore
+from app.kg.types import DimensionType, EdgeType, EntityType
 
 logger = logging.getLogger(__name__)
 
@@ -149,18 +157,29 @@ def _guess_partitions(tm: TableMeta) -> list[str]:
     return [c.column_name for c in tm.columns if clf._is_time_column(c)][:1]
 
 
-async def build_kg(session, ds_id: uuid.UUID, meta_table: MetaTable, tm: TableMeta,
-                   classifications: dict, stats_by_col: dict | None = None,
+async def build_kg(kg: KgStore, session, ds_id: uuid.UUID, meta_table: MetaTable,
+                   tm: TableMeta, classifications: dict,
+                   stats_by_col: dict | None = None,
                    stats: KgBuildStats | None = None) -> None:
     """为单表生成/更新 KG 实体与边。"""
     stats = stats or KgBuildStats()
     stats_by_col = stats_by_col or {}
+    table_id = str(meta_table.id)
+
+    # 表镜像先行：后续 METRIC_ON_TABLE / DIM_ON_TABLE / TABLE_JOIN 边的端点
+    await kg.mirror_table(
+        table_id=table_id, table_name=tm.table_name, datasource_id=str(ds_id),
+        schema_name=tm.schema_name or "",
+        layer=(meta_table.layer.value if hasattr(meta_table.layer, "value")
+               else str(meta_table.layer or "unknown")),
+        comment=tm.comment or "")
 
     # 预取与本表相关的已存在边到内存集合（本表指标发出的边 / 指向本表的边 / 本表发出的边），
-    # 后续建边差集后批量 add，替代每边一次 SELECT（指标×维度边数量级最大）。
-    edge_keys = await _table_edge_keys(session, meta_table)
+    # 后续建边差集后攒批 merge_edges，替代每边一次查询（指标×维度边数量级最大）
+    edge_keys = await kg.table_edge_keys(table_id)
+    pending_edges: list[KgEdgeDTO] = []
 
-    # 已有列 ORM 对象
+    # 已有列 ORM 对象（物理元数据仍在 RDB）
     col_rows: dict[str, MetaColumn] = {
         c.column_name: c for c in (await session.execute(
             select(MetaColumn).where(MetaColumn.table_id == meta_table.id)
@@ -175,12 +194,9 @@ async def build_kg(session, ds_id: uuid.UUID, meta_table: MetaTable, tm: TableMe
         col_row = col_rows.get(c.column_name)
         existing = None
         if col_row is not None:
-            existing = (await session.execute(
-                select(KgMetric).where(KgMetric.table_id == meta_table.id,
-                                       KgMetric.column_id == col_row.id)
-            )).scalar_one_or_none()
+            # 幂等锚点：同表同物理列（墓碑判定先于一切）
+            existing = await kg.find_metric_by_column(table_id, str(col_row.id))
         name = nice_metric_name(c)
-        st = stats_by_col.get(c.column_name) or {}
         incoming = {
             "agg_function": cls.agg.value if cls.agg else None,
             "business_def": default_business_def(tm.comment, c, cls.agg.value if cls.agg else None),
@@ -189,32 +205,40 @@ async def build_kg(session, ds_id: uuid.UUID, meta_table: MetaTable, tm: TableMe
         }
         if existing is None:
             # 全局唯一名处理：同名不同物理列 → 追加表上下文
-            final_name = await _unique_metric_name(session, name, meta_table)
-            m = KgMetric(
-                name=final_name,
-                aliases=[c.column_name],
-                table_id=meta_table.id,
-                column_id=col_row.id if col_row else None,
-                source=SourceKind.AUTO,
-                period_grain="day" if meta_table.layer in (TableLayer.DWD, TableLayer.DWS, TableLayer.ADS) else "day",
+            final_name = await _unique_metric_name(kg, name, meta_table)
+            props = {
+                "name": final_name,
+                "aliases": [c.column_name],
+                "table_id": table_id,
+                "column_id": str(col_row.id) if col_row else None,
+                "source": SourceKind.AUTO,
+                "period_grain": "day",
                 **incoming,
-            )
-            session.add(m)
-            await session.flush()
+            }
+            try:
+                m = await kg.create_metric(props)
+            except KgDuplicateError:
+                # 并发/残留重名：按 _unique_metric_name 逻辑加表后缀重试一次
+                props["name"] = await _unique_metric_name(kg, name, meta_table)
+                m = await kg.create_metric(props)
             stats.entities_created += 1
-            await _edge(session, EntityType.METRIC, m.id, EntityType.TABLE, meta_table.id,
-                        EdgeType.METRIC_ON_TABLE, known=edge_keys)
+            _queue_edge(pending_edges, edge_keys, EntityType.METRIC, m.id,
+                        EntityType.TABLE, table_id, EdgeType.METRIC_ON_TABLE)
         else:
             if is_fully_protected(existing) or is_tombstoned(existing):
                 stats.entities_skipped_manual += 1
                 continue
             # business_def 是自动生成占位，apply_auto_merge 会跳过人工改过的字段
-            apply_auto_merge(existing, incoming,
-                             ["agg_function", "confidence", "business_domain", "business_def"])
+            auto_fields = ["agg_function", "confidence", "business_domain", "business_def"]
+            if apply_auto_merge(existing, incoming, auto_fields):
+                fields = {f: getattr(existing, f) for f in auto_fields}
+                fields["edited_fields"] = existing.edited_fields
+                fields["source"] = existing.source
+                await kg.update_metric(existing.id, fields)
             stats.entities_updated += 1
 
     # ---- 维度 ----
-    dim_ids_on_table: list[uuid.UUID] = []
+    dim_ids_on_table: list[str] = []
     for c in tm.columns:
         cls = classifications.get(c.column_name)
         if not cls or cls.role != SemanticRole.DIMENSION:
@@ -222,52 +246,48 @@ async def build_kg(session, ds_id: uuid.UUID, meta_table: MetaTable, tm: TableMe
         col_row = col_rows.get(c.column_name)
         name = nice_dimension_name(c)
         st = stats_by_col.get(c.column_name) or {}
-        dim = (await session.execute(
-            select(KgDimension).where(KgDimension.name == name)
-        )).scalar_one_or_none()
-        rel = {"table_id": str(meta_table.id), "table_name": tm.table_name,
-               "column_id": str(col_row.id) if col_row else None,
-               "column_name": c.column_name}
+        dim = await kg.get_dimension_by_name(name)
         examples = st.get("examples") or []
         if dim is None:
-            dim = KgDimension(
-                name=name,
-                aliases=[c.column_name],
-                description=f"【自动生成】来自 {tm.table_name}.{c.column_name}"
-                            + (f"（{c.comment}）" if c.comment else ""),
-                dimension_type=DimensionType(cls.dimension_type or "other"),
-                value_examples=examples[:15],
-                related_columns=[rel],
-                source=SourceKind.AUTO,
-            )
-            session.add(dim)
-            await session.flush()
+            dim = await kg.create_dimension({
+                "name": name,
+                "aliases": [c.column_name],
+                "description": f"【自动生成】来自 {tm.table_name}.{c.column_name}"
+                               + (f"（{c.comment}）" if c.comment else ""),
+                "dimension_type": DimensionType(cls.dimension_type or "other"),
+                "value_examples": examples[:15],
+                "source": SourceKind.AUTO,
+            })
             stats.entities_created += 1
         else:
             if is_fully_protected(dim) or is_tombstoned(dim):
                 stats.entities_skipped_manual += 1
                 dim_ids_on_table.append(dim.id)
                 continue
-            incoming = {
-                "value_examples": (list(dim.value_examples or []) + examples)[:15],
-                "related_columns": _merge_related(dim.related_columns, rel),
-            }
-            apply_auto_merge(dim, incoming, ["value_examples", "related_columns"])
+            incoming = {"value_examples": (list(dim.value_examples or []) + examples)[:15]}
+            if apply_auto_merge(dim, incoming, ["value_examples"]):
+                await kg.update_dimension(dim.id, {
+                    "value_examples": dim.value_examples,
+                    "edited_fields": dim.edited_fields,
+                    "source": dim.source,
+                })
             stats.entities_updated += 1
         dim_ids_on_table.append(dim.id)
-        await _edge(session, EntityType.DIMENSION, dim.id, EntityType.TABLE, meta_table.id,
-                    EdgeType.DIM_ON_TABLE, known=edge_keys)
+        # related_columns 的真身：DIM_ON_TABLE 边（属性带列定位，回填由 store 读侧负责）
+        _queue_edge(pending_edges, edge_keys, EntityType.DIMENSION, dim.id,
+                    EntityType.TABLE, table_id, EdgeType.DIM_ON_TABLE,
+                    properties={"column_id": str(col_row.id) if col_row else None,
+                                "column_name": c.column_name,
+                                "table_name": tm.table_name})
 
     # ---- METRIC_DIM_ALLOWED：同表指标×维度 共现关系（约束校验的默认白名单） ----
-    table_metrics = (await session.execute(
-        select(KgMetric).where(KgMetric.table_id == meta_table.id)
-    )).scalars().all()
+    table_metrics = await kg.metrics_on_table(table_id)
     for m in table_metrics:
         if is_tombstoned(m):
             continue
         for did in dim_ids_on_table:
-            await _edge(session, EntityType.METRIC, m.id, EntityType.DIMENSION, did,
-                        EdgeType.METRIC_DIM_ALLOWED, known=edge_keys)
+            _queue_edge(pending_edges, edge_keys, EntityType.METRIC, m.id,
+                        EntityType.DIMENSION, did, EdgeType.METRIC_DIM_ALLOWED)
 
     # ---- TABLE_JOIN：库内声明了外键的优先用外键 ----
     # 命名约定推断无法覆盖的表关系由 infer_table_joins 在整库扫描结束后补齐。
@@ -277,15 +297,17 @@ async def build_kg(session, ds_id: uuid.UUID, meta_table: MetaTable, tm: TableMe
                                     MetaTable.table_name == fk["ref_table"])
         )).scalar_one_or_none()
         if ref_table is not None:
-            await _edge(session, EntityType.TABLE, meta_table.id, EntityType.TABLE,
-                        ref_table.id, EdgeType.TABLE_JOIN,
+            _queue_edge(pending_edges, edge_keys, EntityType.TABLE, table_id,
+                        EntityType.TABLE, str(ref_table.id), EdgeType.TABLE_JOIN,
                         properties={"join_keys": [fk["column"], fk["ref_column"]],
                                     "left_key": fk["column"], "right_key": fk["ref_column"],
-                                    "join_type": "left", "inferred": False},
-                        known=edge_keys)
+                                    "join_type": "left", "inferred": False})
+
+    if pending_edges:
+        await kg.merge_edges(pending_edges)
 
 
-async def infer_table_joins(session, ds_id: uuid.UUID) -> int:
+async def infer_table_joins(kg: KgStore, session, ds_id: uuid.UUID) -> int:
     """推断星型/雪花模型的事实表→维表关系，写入 TABLE_JOIN 边（PRD 3.6「自动抽取表关系」）。
 
     为什么不能只靠外键：`insp.get_foreign_keys()` 对没声明 FK 的库（SQLite 演示库、
@@ -319,13 +341,9 @@ async def infer_table_joins(session, ds_id: uuid.UUID) -> int:
             if x.is_primary_key:
                 pk_col_index.setdefault((x.column_name or "").lower(), t)
 
-    created = 0
-    # 整批预取已存在的 TABLE_JOIN 边，差集后批量 add（替代每候选边一次 SELECT）
-    join_keys_known = {(r[0], str(r[1]), str(r[2]), str(r[3]), str(r[4]))
-                       for r in (await session.execute(
-                           select(KgEdge.edge_type, KgEdge.src_type, KgEdge.src_id,
-                                  KgEdge.dst_type, KgEdge.dst_id)
-                           .where(KgEdge.edge_type == EdgeType.TABLE_JOIN))).all()}
+    # 整批预取已存在的 TABLE_JOIN 边，差集后攒批 merge_edges（替代每候选边一次查询）
+    join_keys_known = await kg.edge_keys(EdgeType.TABLE_JOIN)
+    pending: list[KgEdgeDTO] = []
     for t in tables:
         if t.layer == TableLayer.DIM:
             continue  # 维表之间不再连（雪花模型的中间维表由人工维护）
@@ -343,33 +361,23 @@ async def infer_table_joins(session, ds_id: uuid.UUID) -> int:
             pk = next((x for x in cols_by_table.get(str(target.id), []) if x.is_primary_key), None)
             if pk is None:
                 continue
-            if await _edge(session, EntityType.TABLE, t.id, EntityType.TABLE, target.id,
-                           EdgeType.TABLE_JOIN,
-                           properties={"join_keys": [col, pk.column_name],
-                                       "left_key": col, "right_key": pk.column_name,
-                                       "join_type": "left", "inferred": True},
-                           known=join_keys_known):
-                created += 1
-    return created
+            _queue_edge(pending, join_keys_known, EntityType.TABLE, t.id,
+                        EntityType.TABLE, target.id, EdgeType.TABLE_JOIN,
+                        properties={"join_keys": [col, pk.column_name],
+                                    "left_key": col, "right_key": pk.column_name,
+                                    "join_type": "left", "inferred": True})
+    if pending:
+        await kg.merge_edges(pending)
+    return len(pending)
 
 
-def _merge_related(existing: list, rel: dict) -> list:
-    out = list(existing or [])
-    key = (rel.get("table_id"), rel.get("column_name"))
-    if not any((r.get("table_id"), r.get("column_name")) == key for r in out):
-        out.append(rel)
-    return out
-
-
-async def _unique_metric_name(session, base: str, meta_table: MetaTable) -> str:
+async def _unique_metric_name(kg: KgStore, base: str, meta_table: MetaTable) -> str:
     name = base
     while True:
-        hit = (await session.execute(
-            select(KgMetric).where(KgMetric.name == name)
-        )).scalar_one_or_none()
+        hit = await kg.get_metric_by_name(name)
         if hit is None:
             return name
-        if hit.table_id == meta_table.id:
+        if hit.table_id == str(meta_table.id):
             return name  # 同表重建场景，由 column 匹配先行处理
         name = f"{base}({_strip_layer(meta_table.table_name) or meta_table.table_name})"
         base = name  # 极端碰撞时最多再叠一层
@@ -377,49 +385,25 @@ async def _unique_metric_name(session, base: str, meta_table: MetaTable) -> str:
             return f"{name[:96]}~"
 
 
-async def _table_edge_keys(session, meta_table: MetaTable) -> set[tuple]:
-    """预取与本表相关的已存在边 key 集合：本表指标发出的边（ALLOWED/METRIC_ON_TABLE）、
-    指向本表的边（DIM_ON_TABLE/METRIC_ON_TABLE）、本表作为 src 的边（TABLE_JOIN/外键）。"""
-    metric_ids = select(KgMetric.id).where(KgMetric.table_id == meta_table.id)
-    rows = (await session.execute(
-        select(KgEdge.edge_type, KgEdge.src_type, KgEdge.src_id,
-               KgEdge.dst_type, KgEdge.dst_id)
-        .where(_or_(
-            KgEdge.src_id.in_(metric_ids),
-            KgEdge.dst_id == meta_table.id,
-            KgEdge.src_id == meta_table.id,
-        )))).all()
-    return {(r[0], str(r[1]), str(r[2]), str(r[3]), str(r[4])) for r in rows}
+def _queue_edge(pending: list[KgEdgeDTO], known: set[tuple],
+                src_type: EntityType, src_id, dst_type: EntityType, dst_id,
+                edge_type: EdgeType, properties: dict | None = None) -> bool:
+    """幂等攒边：known 为预取的已存在边 key 集合（内存差集），命中即跳过。
 
-
-async def _edge(session, src_type: EntityType, src_id, dst_type: EntityType, dst_id,
-                edge_type: EdgeType, properties: dict | None = None,
-                known: set[tuple] | None = None) -> bool:
-    """幂等建边，返回是否新建（已存在返回 False）。
-
-    known 非空时走「预取集合 + 差集」路径：调用方一次性预取已存在边，
-    本函数只做内存比对并登记新 key（防同批重复 add），消除每边一次 SELECT；
-    库层唯一约束 uq_edge 仍作为并发兜底。
+    key 元素统一取枚举 value 字符串；EdgeType/EntityType 是 str 枚举，
+    与 store 端用枚举成员构造的 key 相等且同哈希，可放心混用。
     """
-    if known is not None:
-        key = (edge_type, str(src_type), str(src_id), str(dst_type), str(dst_id))
-        if key in known:
-            return False
-        known.add(key)
-        session.add(KgEdge(src_type=src_type, src_id=src_id, dst_type=dst_type,
-                           dst_id=dst_id, edge_type=edge_type,
-                           properties=properties or {}, source=SourceKind.AUTO))
-        await session.flush()
-        return True
-    hit = (await session.execute(
-        select(KgEdge).where(KgEdge.edge_type == edge_type, KgEdge.src_type == src_type,
-                             KgEdge.src_id == src_id, KgEdge.dst_type == dst_type,
-                             KgEdge.dst_id == dst_id)
-    )).scalar_one_or_none()
-    if hit is None:
-        session.add(KgEdge(src_type=src_type, src_id=src_id, dst_type=dst_type,
-                           dst_id=dst_id, edge_type=edge_type,
-                           properties=properties or {}, source=SourceKind.AUTO))
-        await session.flush()
-        return True
-    return False
+    key = (_val(edge_type), _val(src_type), str(src_id), _val(dst_type), str(dst_id))
+    if key in known:
+        return False
+    known.add(key)
+    pending.append(KgEdgeDTO(
+        src_type=_val(src_type), src_id=str(src_id),
+        dst_type=_val(dst_type), dst_id=str(dst_id),
+        edge_type=_val(edge_type),
+        properties=properties or {}, source=SourceKind.AUTO))
+    return True
+
+
+def _val(v) -> str:
+    return v.value if hasattr(v, "value") else str(v)

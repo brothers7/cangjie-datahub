@@ -14,9 +14,12 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.security import hash_password
+from app.db import neo4j as neo4j_mod
 from app.db.models import Base, DataSource, DsStatus, DbType, Role, ScanJob, ScanJobStatus, ScanMode, User
 from app.db.models.base import utcnow
+from app.db.neo4j import get_kg
 from app.db.session import get_engine, get_session_factory
+from app.kg.types import MetricStatus
 from app.kg.validator import ensure_default_rules
 
 logger = logging.getLogger("bootstrap")
@@ -134,6 +137,13 @@ async def bootstrap(reseed_demo: bool = False) -> None:
     await _migrate_columns()
     logger.info("tables ready")
 
+    # 1.5 Neo4j 约束/索引初始化：图谱是问答主链路，失败记 error 不阻断启动
+    #     （readyz 探测会以 503 暴露，与 Qdrant 的降级语义不同）
+    try:
+        await neo4j_mod.init_constraints()
+    except Exception as e:
+        logger.error("neo4j init_constraints failed: %s", e)
+
     async with get_session_factory()() as session:
         # 2. 默认管理员
         admin = (await session.execute(
@@ -182,20 +192,19 @@ async def bootstrap(reseed_demo: bool = False) -> None:
                 logger.info("demo datasource scanned: %s tables, entities=%s",
                             report["tables_total"], report.get("entities"))
 
-        # 4. 默认图谱规则
-        await ensure_default_rules(session)
-        await session.commit()
+        # 4. 默认图谱规则（Neo4j，MERGE 幂等，可重复调用）
+        try:
+            await ensure_default_rules(get_kg())
+        except Exception as e:
+            logger.error("ensure default kg rules failed: %s", e)
 
     # 5. 指标文本向量索引（embedding 可用时）
     try:
         from app.agent.memory import long_term
-        async with get_session_factory()() as session:
-            from app.db.models import KgMetric, MetricStatus
-            metrics = (await session.execute(
-                select(KgMetric).where(KgMetric.status == MetricStatus.ACTIVE))).scalars().all()
-            if metrics and await long_term.embedding_available():
-                n = await long_term.index_metric_texts(metrics)
-                logger.info("indexed %d metric texts into qdrant", n)
+        metrics = await get_kg().list_metrics(status=MetricStatus.ACTIVE)
+        if metrics and await long_term.embedding_available():
+            n = await long_term.index_metric_texts(metrics)
+            logger.info("indexed %d metric texts into qdrant", n)
     except Exception as e:
         logger.debug("metric vector index skipped: %s", e)
 

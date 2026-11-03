@@ -10,8 +10,6 @@ from app.db.models.integration import (AirflowConfig, AzkabanConfig, CustomSkill
                                        SkillStatus, SkillType)
 from app.db.models.governance import DwStandard, GovernanceRun, ProbeRun
 from app.db.models.job import AuditLog, ScanJob, ScanJobStatus, ScanMode
-from app.db.models.kg import (DimensionType, EdgeType, EntityType, KgDimension, KgEdge, KgMetric,
-                              KgValidationRule, MetricStatus, RuleSeverity, RuleType)
 from app.db.models.llm import (LlmCallLog, LlmConfig, LlmHealthStatus, LlmScene, LlmSceneBinding,
                                ModelKind, Protocol)
 from app.db.models.metadata import (AggFunc, MetaColumn, MetaTable, SemanticRole, SourceKind,
@@ -27,9 +25,6 @@ __all__ = [
     "DataSource", "DbType", "DsStatus",
     # metadata
     "MetaTable", "MetaColumn", "TableLayer", "SemanticRole", "AggFunc", "SourceKind",
-    # kg
-    "KgMetric", "KgDimension", "KgEdge", "KgValidationRule",
-    "MetricStatus", "DimensionType", "EdgeType", "EntityType", "RuleType", "RuleSeverity",
     # llm
     "LlmConfig", "LlmSceneBinding", "LlmCallLog", "Protocol", "ModelKind", "LlmScene", "LlmHealthStatus",
     # chat

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from datetime import timedelta
 
@@ -21,6 +22,8 @@ from app.metadata.scanner import scan_datasource
 from app.schemas.entities import DatasourceIn, DatasourceOut, DatasourceUpdateIn
 
 router = APIRouter(prefix="/datasources", tags=["datasources"])
+
+logger = logging.getLogger(__name__)
 
 VALID_TYPES = {t.value for t in DbType}
 
@@ -145,6 +148,12 @@ async def delete_datasource(ds_id: str, db: AsyncSession = Depends(get_db),
     await db.commit()
     from app.connectors.base import Connector
     Connector.drop_cached_engine(str(ds_id))   # 销毁连接池缓存，不留残留连接
+    try:
+        from app.db.neo4j import get_kg
+        await get_kg().delete_mirror_by_datasource(str(ds_id))
+    except Exception:
+        logger.warning("Neo4j 表镜像清理失败（数据源 %s），不影响删除", ds_id,
+                       exc_info=True)
     await _refresh_scan_jobs()
     return {"ok": True}
 

@@ -8,14 +8,15 @@ from __future__ import annotations
 import re
 import uuid
 
-from sqlalchemy import or_ as _or_
 from sqlalchemy import select
 
 from app.agent.skills.base import skill
-from app.db.models import (EdgeType, KgDimension, KgEdge, KgMetric, MetaColumn,
-                           MetaTable, MetricStatus)
+from app.db.models import MetaColumn, MetaTable
 from app.db.models.llm import LlmScene
+from app.db.neo4j import get_kg
 from app.kg import service as kg_service
+from app.kg.dto import KgMetricDTO
+from app.kg.types import EdgeType, MetricStatus
 from app.llm.gateway import gateway
 from app.llm.types import ChatMessage
 
@@ -60,16 +61,18 @@ async def match_tables(session, datasource_id, question: str,
 
     # KG 链接补充：指标/维度名命中 → 挂到所在表
     try:
-        linked = await kg_service.link_entities(session, question, datasource_id)
+        kg = get_kg()
+        linked = await kg_service.link_entities(
+            kg, question, str(datasource_id) if datasource_id else None)
         for c in linked.metrics[:5]:
-            m = await session.get(KgMetric, uuid.UUID(c.id))
+            m = await kg.get_metric(c.id)
             if m and m.table_id:
-                t = await session.get(MetaTable, m.table_id)
+                t = await session.get(MetaTable, uuid.UUID(m.table_id))
                 if t is not None:
                     matched.setdefault(str(t.id), t)
         for c in linked.dimensions[:5]:
             # related_columns 里的 table_id 即维度落点
-            d = await session.get(KgDimension, uuid.UUID(c.id))
+            d = await kg.get_dimension(c.id)
             for rel in (d.related_columns or []) if d else []:
                 tid = rel.get("table_id")
                 if tid:
@@ -84,14 +87,13 @@ async def match_tables(session, datasource_id, question: str,
 
 
 async def match_metrics(session, datasource_id, question: str,
-                        limit: int = 5) -> list[KgMetric]:
+                        limit: int = 5) -> list[KgMetricDTO]:
     """定位问题涉及的 KG 指标：指标名/别名与问题互相包含（长度≥2 防误命中）。"""
     q = (question or "").lower()
     if not q:
         return []
-    metrics = list((await session.execute(
-        select(KgMetric).where(KgMetric.status == MetricStatus.ACTIVE))).scalars())
-    hits: list[KgMetric] = []
+    metrics = await get_kg().list_metrics(status=MetricStatus.ACTIVE)
+    hits: list[KgMetricDTO] = []
     for m in metrics:
         names = [m.name, *(m.aliases or [])]
         for n in names:
@@ -104,16 +106,15 @@ async def match_metrics(session, datasource_id, question: str,
     return hits
 
 
-async def metric_cards(session, metrics: list[KgMetric]) -> list[dict]:
+async def metric_cards(session, metrics: list[KgMetricDTO]) -> list[dict]:
     """指标口径卡（结构化 payload，前端卡片渲染）：口径/公式/聚合/粒度/单位/可查表。"""
     if not metrics:
         return []
     # 可查表边一次 IN 批量取回：{指标id: [表id]}，替代每指标一次边查询
     extra_tables: dict[str, list] = {}
-    for e in (await session.execute(
-            select(KgEdge).where(KgEdge.edge_type == EdgeType.METRIC_ON_TABLE,
-                                 KgEdge.src_id.in_([m.id for m in metrics])))).scalars():
-        extra_tables.setdefault(str(e.src_id), []).append(e.dst_id)
+    for e in await get_kg().edges_by_type(EdgeType.METRIC_ON_TABLE,
+                                          src_ids=[m.id for m in metrics]):
+        extra_tables.setdefault(e.src_id, []).append(e.dst_id)
     # 涉及表一次 IN 批量取回，替代逐表 session.get
     all_tids = {m.table_id for m in metrics if m.table_id}
     for tids in extra_tables.values():
@@ -121,7 +122,8 @@ async def metric_cards(session, metrics: list[KgMetric]) -> list[dict]:
     table_by_id: dict[str, MetaTable] = {}
     if all_tids:
         for t in (await session.execute(
-                select(MetaTable).where(MetaTable.id.in_(list(all_tids))))).scalars():
+                select(MetaTable).where(
+                    MetaTable.id.in_([uuid.UUID(x) for x in all_tids])))).scalars():
             table_by_id[str(t.id)] = t
 
     cards: list[dict] = []
@@ -233,10 +235,9 @@ async def build_context(session, datasource_id, question: str) -> tuple[str, lis
         cols_by_table.setdefault(str(c.table_id), []).append(c)
 
     # 命中表上的 KG 指标
-    metrics_by_table: dict[str, list[KgMetric]] = {}
-    for m in (await session.execute(
-            select(KgMetric).where(KgMetric.table_id.in_(hit_ids),
-                                   KgMetric.status == MetricStatus.ACTIVE))).scalars():
+    metrics_by_table: dict[str, list[KgMetricDTO]] = {}
+    for m in await get_kg().list_metrics(status=MetricStatus.ACTIVE,
+                                         table_ids=[str(t.id) for t in hit]):
         metrics_by_table.setdefault(str(m.table_id), []).append(m)
 
     parts.append("## 数据目录（命中表详情）")
@@ -267,10 +268,7 @@ async def build_context(session, datasource_id, question: str) -> tuple[str, lis
         parts.append("字段：\n" + ("\n".join(col_lines) if col_lines else "  （无字段信息）"))
 
     # 表关系（命中表作为任一端点的 JOIN 边）
-    edges = (await session.execute(
-        select(KgEdge).where(KgEdge.edge_type == EdgeType.TABLE_JOIN,
-                             _or_(KgEdge.src_id.in_(hit_ids), KgEdge.dst_id.in_(hit_ids)))
-    )).scalars().all()
+    edges = await get_kg().join_edges_touching([str(t) for t in hit_ids])
     if edges:
         id_name = {str(t.id): t.table_name for t in tables}
         parts.append("\n## 表关系（已登记）")

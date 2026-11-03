@@ -15,6 +15,7 @@ from app.connectors.registry import get_connector
 from app.core.config import settings
 from app.db.models import DataSource, MetaTable, ScanJob, ScanJobStatus, ScanMode
 from app.db.models.base import utcnow
+from app.db.neo4j import get_kg
 from app.kg import builder as kg_builder
 from app.kg import classifier as clf
 from app.kg.validator import run_validation
@@ -59,6 +60,7 @@ async def scan_datasource(session, ds: DataSource, mode: ScanMode,
     batch = max(5, settings.scan_batch_size)
     processed = 0
     stats = kg_builder.KgBuildStats()
+    kg = get_kg()  # 表镜像由 build_kg 开头 mirror_table 完成，无需在 upsert_meta 后重复 MERGE
 
     for i in range(0, len(table_metas), batch):
         for tm in table_metas[i:i + batch]:
@@ -83,7 +85,7 @@ async def scan_datasource(session, ds: DataSource, mode: ScanMode,
                 # （meta_tables.create_time / meta_tables.storage_format），此处正常写即可
                 meta_table.create_time = tm.create_time
                 meta_table.storage_format = tm.storage_format
-                await kg_builder.build_kg(session, ds.id, meta_table, tm,
+                await kg_builder.build_kg(kg, session, ds.id, meta_table, tm,
                                           classifications, stats_by_col, stats)
             except Exception as e:  # 单表失败不影响整体
                 logger.exception("scan table %s failed", tm.table_name)
@@ -97,7 +99,7 @@ async def scan_datasource(session, ds: DataSource, mode: ScanMode,
 
     # 表关系推断必须在全表扫描结束后做：逐表构建时还不知道后续维表是否存在
     try:
-        report["joins_inferred"] = await kg_builder.infer_table_joins(session, ds.id)
+        report["joins_inferred"] = await kg_builder.infer_table_joins(kg, session, ds.id)
     except Exception as e:
         logger.exception("infer table joins failed")
         report["errors"].append(f"表关系推断失败: {e}")

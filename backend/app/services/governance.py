@@ -13,8 +13,9 @@ import re
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import (EdgeType, EtlTask, KgEdge, MaskingRule, MetaColumn,
+from app.db.models import (EtlTask, MaskingRule, MetaColumn,
                            MetaTable, TableLayer)
+from app.db.neo4j import get_kg
 from app.services import dw_standards
 
 DOMAIN_LABELS = {
@@ -97,14 +98,11 @@ async def run_rule_engine(db: AsyncSession, ds_ids: list | None) -> list[dict]:
                     "按数仓规范重命名或迁表，命名规范见「数仓规范」模块", "none"))
 
     # ---------- 模型治理 ----------
+    # TABLE_JOIN 连通集走 Neo4j 一条 Cypher，内存 join（跨库两段式联查）
     connected: set = set()
     table_ids = [t.id for t in tables]
     if table_ids:
-        for e in (await db.execute(
-                select(KgEdge).where(KgEdge.edge_type == EdgeType.TABLE_JOIN,
-                                     KgEdge.src_id.in_(table_ids)))).scalars():
-            connected.add(e.src_id)
-            connected.add(e.dst_id)
+        connected = await get_kg().connected_table_ids([str(t) for t in table_ids])
     referenced: set[str] = set()
     target_count: dict[str, list[EtlTask]] = {}
     for task in tasks:
@@ -114,7 +112,7 @@ async def run_rule_engine(db: AsyncSession, ds_ids: list | None) -> list[dict]:
             if isinstance(s, dict) and s.get("table"):
                 referenced.add(s["table"])
     for t in tables:
-        if t.id not in connected and t.layer not in (TableLayer.ODS, TableLayer.DIM) \
+        if str(t.id) not in connected and t.layer not in (TableLayer.ODS, TableLayer.DIM) \
                 and t.table_name not in referenced:
             findings.append(_finding(
                 "model", "info", t.table_name, "孤岛表（无上下游关系）",

@@ -1,16 +1,22 @@
-"""知识图谱查询服务：实体链接 / 表路由 / 约束校验 / 口径上下文（防幻觉核心）。"""
+"""知识图谱查询服务：实体链接 / 表路由 / 约束校验 / 口径上下文（防幻觉核心）。
+
+Neo4j 迁移后「换引擎不换接口」：图数据（指标/维度/边）经 KgStore 走 Neo4j，
+物理元数据（MetaTable/MetaColumn 的 time 列、right_columns 等）仍走 RDB session。
+"""
 from __future__ import annotations
 
 import re
 import uuid
 from dataclasses import dataclass, field
 
-from sqlalchemy import or_ as _or_
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import (EdgeType, EntityType, KgDimension, KgEdge, KgMetric, KgValidationRule,
-                           MetaColumn, MetaTable, MetricStatus, RuleSeverity, RuleType)
+from app.db.models import MetaColumn, MetaTable
 from app.db.models.metadata import TableLayer
+from app.kg.dto import KgDimensionDTO, KgMetricDTO
+from app.kg.store import KgStore
+from app.kg.types import MetricStatus, RuleSeverity, RuleType
 
 # 表分层路由优先级（PRD 3.6 数仓路由：优先查汇总层）
 _LAYER_PRIORITY = {
@@ -95,12 +101,12 @@ _DIM_NAME_SUFFIX_RE = re.compile(r"(名称|编号|代码|描述|备注|ID|id)$")
 _DIM_ID_LIKE_RE = re.compile(r"(^|_)(id|uuid|guid|no|code)$|(ID|编号|代码)$")
 
 
-def _is_id_like_dim(d: KgDimension) -> bool:
+def _is_id_like_dim(d: KgDimensionDTO) -> bool:
     return bool(_DIM_ID_LIKE_RE.search(d.name or "")
                 or _DIM_ID_LIKE_RE.search(str((d.aliases or [""])[0])))
 
 
-def _dim_surface_forms(d: KgDimension) -> set[str]:
+def _dim_surface_forms(d: KgDimensionDTO) -> set[str]:
     forms: set[str] = set()
     for raw in [d.name, *(d.aliases or [])]:
         if not raw:
@@ -114,28 +120,14 @@ def _dim_surface_forms(d: KgDimension) -> set[str]:
 
 # ---------- 实体链接 ----------
 
-async def link_entities(session, question: str, datasource_id: uuid.UUID | None = None,
+async def link_entities(kg: KgStore, question: str,
+                        datasource_id: uuid.UUID | str | None = None,
                         extra_metric_texts: dict[str, list] | None = None) -> LinkedEntities:
-    """精确 + 别名匹配。向量召回（Qdrant）由管线补充，此处保持纯 DB 可测。"""
+    """精确 + 别名匹配。向量召回（Qdrant）由管线补充，此处保持纯图查询、不依赖 RDB。"""
     q = question.lower()
-
-    mq = select(KgMetric).where(KgMetric.status == MetricStatus.ACTIVE)
-    dq = select(KgDimension).where(KgDimension.status == MetricStatus.ACTIVE)
-    if datasource_id:
-        mq = mq.where(KgMetric.table_id.in_(
-            select(MetaTable.id).where(MetaTable.datasource_id == datasource_id)))
-        # 维度经 DIM_ON_TABLE 边关联到该数据源的表。
-        # 注意边方向：src=DIMENSION、dst=TABLE（见 kg/builder.py 的 _edge 调用）。
-        dq = dq.where(KgDimension.id.in_(
-            select(KgEdge.src_id).where(
-                KgEdge.edge_type == EdgeType.DIM_ON_TABLE,
-                KgEdge.src_type == EntityType.DIMENSION,
-                KgEdge.dst_id.in_(
-                    select(MetaTable.id).where(MetaTable.datasource_id == datasource_id)),
-            )
-        ))
-    metrics = (await session.execute(mq)).scalars().all()
-    dims = (await session.execute(dq)).scalars().all()
+    ds = str(datasource_id) if datasource_id else None
+    metrics = await kg.list_metrics(status=MetricStatus.ACTIVE, datasource_id=ds)
+    dims = await kg.list_dimensions(status=MetricStatus.ACTIVE, datasource_id=ds)
 
     result = LinkedEntities()
     for m in metrics:
@@ -189,30 +181,26 @@ async def link_entities(session, question: str, datasource_id: uuid.UUID | None 
     return result
 
 
-async def get_metric_details(session, metric_ids: list[str]) -> list[KgMetric]:
+async def get_metric_details(kg: KgStore, metric_ids: list[str]) -> list[KgMetricDTO]:
     if not metric_ids:
         return []
-    rows = (await session.execute(
-        select(KgMetric).where(KgMetric.id.in_([uuid.UUID(x) for x in metric_ids]))
-    )).scalars().all()
+    rows = await kg.get_metrics_by_ids(metric_ids)
     order = {mid: i for i, mid in enumerate(metric_ids)}
     return sorted(rows, key=lambda m: order.get(str(m.id), 999))
 
 
-async def get_dimension_details(session, dim_ids: list[str]) -> list[KgDimension]:
+async def get_dimension_details(kg: KgStore, dim_ids: list[str]) -> list[KgDimensionDTO]:
     if not dim_ids:
         return []
-    rows = (await session.execute(
-        select(KgDimension).where(KgDimension.id.in_([uuid.UUID(x) for x in dim_ids]))
-    )).scalars().all()
+    rows = await kg.get_dimensions_by_ids(dim_ids)
     order = {did: i for i, did in enumerate(dim_ids)}
     return sorted(rows, key=lambda d: order.get(str(d.id), 999))
 
 
 # ---------- 表路由 ----------
 
-async def resolve_tables(session, metric_ids: list[str], dim_ids: list[str],
-                         need_time: bool = False) -> list[TableCandidate]:
+async def resolve_tables(kg: KgStore, rdb: AsyncSession, metric_ids: list[str],
+                         dim_ids: list[str], need_time: bool = False) -> list[TableCandidate]:
     """候选表打分：分层优先级 + 指标覆盖率 + 维度可用性（PRD 3.6 数仓路由查询）。
 
     - need_time=True（趋势/对比类问题）：无时间列的表直接淘汰，
@@ -227,10 +215,11 @@ async def resolve_tables(session, metric_ids: list[str], dim_ids: list[str],
     async def table_of(tid) -> MetaTable | None:
         if tid is None:
             return None
-        t = await session.get(MetaTable, tid)
+        # DTO.table_id 是 UUID 字符串，RDB 主键查询需转回 uuid
+        t = await rdb.get(MetaTable, uuid.UUID(str(tid)))
         return t
 
-    for m in await get_metric_details(session, metric_ids):
+    for m in await get_metric_details(kg, metric_ids):
         t = await table_of(m.table_id)
         if t is None:
             continue
@@ -241,8 +230,8 @@ async def resolve_tables(session, metric_ids: list[str], dim_ids: list[str],
         cand.covers_metrics += 1
 
     # 维度可用性：维度列在本表上（直接可用）或在 TABLE_JOIN 可达的维表上（JOIN 后可用）
-    dim_rows = await get_dimension_details(session, dim_ids)
-    joinable = await _join_reachable_tables(session, list(tables)) if tables else {}
+    dim_rows = await get_dimension_details(kg, dim_ids)
+    joinable = await _join_reachable_tables(kg, list(tables)) if tables else {}
     for tc in tables.values():
         reach = joinable.get(tc.table_id, set())
         for d in dim_rows:
@@ -254,7 +243,7 @@ async def resolve_tables(session, metric_ids: list[str], dim_ids: list[str],
 
     # 时间列可用性（一次查询取全部候选表的时间列）
     if tables:
-        time_tids = {str(t) for t in (await session.execute(
+        time_tids = {str(t) for t in (await rdb.execute(
             select(MetaColumn.table_id).where(
                 MetaColumn.table_id.in_([uuid.UUID(t) for t in tables]),
                 MetaColumn.semantic_role == "time")
@@ -282,18 +271,14 @@ async def resolve_tables(session, metric_ids: list[str], dim_ids: list[str],
     return sorted(tables.values(), key=lambda x: -x.score)
 
 
-async def _join_reachable_tables(session, table_ids: list[str]) -> dict[str, set[str]]:
+async def _join_reachable_tables(kg: KgStore, table_ids: list[str]) -> dict[str, set[str]]:
     """{表id: 一跳 TABLE_JOIN 可达的表id 集合}（双向，另一端可以是任意表）。"""
     out: dict[str, set[str]] = {t: set() for t in table_ids}
     if not table_ids:
         return out
-    ids = [uuid.UUID(t) for t in table_ids]
-    # 必须用 or_：维表通常不在候选表集合里，只按 src/dst 同时命中的话一条边都查不到
-    for e in (await session.execute(
-            select(KgEdge).where(KgEdge.edge_type == EdgeType.TABLE_JOIN,
-                                 _or_(KgEdge.src_id.in_(ids), KgEdge.dst_id.in_(ids)))
-    )).scalars():
-        s, d = str(e.src_id), str(e.dst_id)
+    # 必须用「任一端点命中」：维表通常不在候选表集合里，只按 src/dst 同时命中的话一条边都查不到
+    for e in await kg.join_edges_touching(table_ids):
+        s, d = e.src_id, e.dst_id
         if s in out:
             out[s].add(d)
         if d in out:
@@ -301,7 +286,7 @@ async def _join_reachable_tables(session, table_ids: list[str]) -> dict[str, set
     return out
 
 
-async def get_join_hints(session, table_ids: list[str]) -> list[JoinHint]:
+async def get_join_hints(kg: KgStore, rdb: AsyncSession, table_ids: list[str]) -> list[JoinHint]:
     """主表到维表的可用 JOIN 提示（自动推断 + 外键边），供 SQL 生成注入。
 
     只返回「左表在 table_ids 中、右表是 DIM 维表」的边：
@@ -309,25 +294,22 @@ async def get_join_hints(session, table_ids: list[str]) -> list[JoinHint]:
     """
     if not table_ids:
         return []
-    ids = [uuid.UUID(t) for t in table_ids]
-    edges = (await session.execute(
-        select(KgEdge).where(KgEdge.edge_type == EdgeType.TABLE_JOIN,
-                             KgEdge.src_id.in_(ids))
-    )).scalars().all()
+    edges = await kg.join_edges_from(table_ids)
     if not edges:
         return []
-    all_ids = set(ids) | {e.dst_id for e in edges}
-    table_rows = (await session.execute(
+    ids = [uuid.UUID(t) for t in table_ids]
+    all_ids = set(ids) | {uuid.UUID(e.dst_id) for e in edges}
+    table_rows = (await rdb.execute(
         select(MetaTable).where(MetaTable.id.in_(all_ids)))).scalars().all()
     by_id = {str(t.id): t for t in table_rows}
     cols_by_table: dict[str, list[MetaColumn]] = {}
-    for c in (await session.execute(
+    for c in (await rdb.execute(
             select(MetaColumn).where(MetaColumn.table_id.in_(all_ids)))).scalars():
         cols_by_table.setdefault(str(c.table_id), []).append(c)
 
     hints: list[JoinHint] = []
     for e in edges:
-        left, right = by_id.get(str(e.src_id)), by_id.get(str(e.dst_id))
+        left, right = by_id.get(e.src_id), by_id.get(e.dst_id)
         if left is None or right is None or right.layer != TableLayer.DIM:
             continue
         props = e.properties or {}
@@ -352,6 +334,7 @@ async def get_join_hints(session, table_ids: list[str]) -> list[JoinHint]:
 class _GraphCache:
     """调用级图谱预取缓存（生命周期 = 一次校验/收窄/扩张调用链，随参数传递）。
 
+    数据源已换成 Neo4j（经 KgStore 读取），缓存语义不变：
     约束校验链路里 _allowed_dim_ids 被每个指标反复调用，原先每次都全量加载
     维度表、逐指标查白名单边与 TABLE_JOIN 邻接，指标多时退化成 3×N 次全表查询。
     这里把这些只读数据在一次调用链内各查一次：
@@ -366,46 +349,33 @@ class _GraphCache:
     def __init__(self) -> None:
         self._allowed: dict[str, set[str]] | None = None
         self._adj: dict[str, set[str]] | None = None
-        self._active_dims: list[KgDimension] | None = None
-        self._dim_by_id: dict[str, KgDimension] | None = None
+        self._active_dims: list[KgDimensionDTO] | None = None
+        self._dim_by_id: dict[str, KgDimensionDTO] | None = None
 
-    async def allowed_map(self, session) -> dict[str, set[str]]:
+    async def allowed_map(self, kg: KgStore) -> dict[str, set[str]]:
         if self._allowed is None:
-            m: dict[str, set[str]] = {}
-            for src, dst in (await session.execute(
-                    select(KgEdge.src_id, KgEdge.dst_id).where(
-                        KgEdge.edge_type == EdgeType.METRIC_DIM_ALLOWED,
-                        KgEdge.src_type == EntityType.METRIC))).all():
-                m.setdefault(str(src), set()).add(str(dst))
-            self._allowed = m
+            self._allowed = await kg.allowed_map()
         return self._allowed
 
-    async def join_adj(self, session) -> dict[str, set[str]]:
+    async def join_adj(self, kg: KgStore) -> dict[str, set[str]]:
         if self._adj is None:
-            adj: dict[str, set[str]] = {}
-            for src, dst in (await session.execute(
-                    select(KgEdge.src_id, KgEdge.dst_id).where(
-                        KgEdge.edge_type == EdgeType.TABLE_JOIN))).all():
-                adj.setdefault(str(src), set()).add(str(dst))
-                adj.setdefault(str(dst), set()).add(str(src))
-            self._adj = adj
+            self._adj = await kg.join_adjacency()
         return self._adj
 
-    async def active_dims(self, session) -> list[KgDimension]:
+    async def active_dims(self, kg: KgStore) -> list[KgDimensionDTO]:
         if self._active_dims is None:
-            self._active_dims = list((await session.execute(
-                select(KgDimension).where(KgDimension.status == MetricStatus.ACTIVE))).scalars())
+            self._active_dims = await kg.list_dimensions(status=MetricStatus.ACTIVE)
         return self._active_dims
 
-    async def dim_by_id(self, session) -> dict[str, KgDimension]:
+    async def dim_by_id(self, kg: KgStore) -> dict[str, KgDimensionDTO]:
         """全量维度按 id（不限状态，与 get_dimension_details 同一判据）。"""
         if self._dim_by_id is None:
-            self._dim_by_id = {str(d.id): d for d in (await session.execute(
-                select(KgDimension))).scalars()}
+            self._dim_by_id = {str(d.id): d for d in await kg.list_dimensions()}
         return self._dim_by_id
 
 
-async def _allowed_dim_ids(session, metric, cache: _GraphCache | None = None) -> set[str] | None:
+async def _allowed_dim_ids(kg: KgStore, metric: KgMetricDTO,
+                           cache: _GraphCache | None = None) -> set[str] | None:
     """指标可用的维度集合。返回 None 表示未登记白名单（不做约束校验）。
 
     同表共现（METRIC_DIM_ALLOWED）只是白名单的一半：星型/雪花模型里
@@ -414,17 +384,17 @@ async def _allowed_dim_ids(session, metric, cache: _GraphCache | None = None) ->
     因此这里把指标表 ``TABLE_JOIN`` 一跳可达的表上的维度也算作可用。
     """
     cache = cache or _GraphCache()
-    amap = await cache.allowed_map(session)
+    amap = await cache.allowed_map(kg)
     if str(metric.id) not in amap:
         return None
     allowed = set(amap[str(metric.id)])
     if metric.table_id is None:
         return allowed
-    reach = (await cache.join_adj(session)).get(str(metric.table_id), set())
+    reach = (await cache.join_adj(kg)).get(str(metric.table_id), set())
     if not reach:
         return allowed
     # 可达维表上的维度：以 related_columns 为准（与 resolve_tables 的维度可用性同一判据）
-    for d in await cache.active_dims(session):
+    for d in await cache.active_dims(kg):
         if str(d.id) in allowed:
             continue
         if any(rel.get("table_id") in reach for rel in (d.related_columns or [])):
@@ -440,8 +410,8 @@ def metric_stem(name: str) -> str:
     return re.split(r"[(（]", name or "")[0].strip()
 
 
-async def expand_metric_siblings(session, metrics: list[KgMetric],
-                                 dims: list[KgDimension]) -> list[KgMetric]:
+async def expand_metric_siblings(kg: KgStore, metrics: list[KgMetricDTO],
+                                 dims: list[KgDimensionDTO]) -> list[KgMetricDTO]:
     """为「目标表提供不了该维度」的指标补上同词干的兄弟指标。
 
     同一物理列在多张表上会被建成多个指标（订单量 / 订单量(trade_daily)）。
@@ -455,7 +425,7 @@ async def expand_metric_siblings(session, metrics: list[KgMetric],
     dim_ids = {str(d.id) for d in dims}
     stems: set[str] = set()
     for m in metrics:
-        if await _metric_serves_dims(session, m, dim_ids, cache):
+        if await _metric_serves_dims(kg, m, dim_ids, cache):
             continue
         stems.add(metric_stem(m.name))
     if not stems:
@@ -463,31 +433,30 @@ async def expand_metric_siblings(session, metrics: list[KgMetric],
 
     out = list(metrics)
     have = {str(m.id) for m in out}
-    for cand in (await session.execute(
-            select(KgMetric).where(KgMetric.status == MetricStatus.ACTIVE))).scalars():
+    for cand in await kg.list_metrics(status=MetricStatus.ACTIVE):
         if str(cand.id) in have or metric_stem(cand.name) not in stems:
             continue
-        if not await _metric_serves_dims(session, cand, dim_ids, cache):
+        if not await _metric_serves_dims(kg, cand, dim_ids, cache):
             continue
         out.append(cand)
         have.add(str(cand.id))
     return out
 
 
-async def _metric_serves_dims(session, metric: KgMetric, dim_ids: set[str],
+async def _metric_serves_dims(kg: KgStore, metric: KgMetricDTO, dim_ids: set[str],
                               cache: _GraphCache | None = None) -> bool:
     """指标能否满足这些维度：白名单放行 ∧ 其表本身或可 JOIN 的表能给出维度列。
 
     dim_ids 为空（时点类问题）时只看白名单。
     """
     cache = cache or _GraphCache()
-    allowed = await _allowed_dim_ids(session, metric, cache)
+    allowed = await _allowed_dim_ids(kg, metric, cache)
     if allowed is not None and not dim_ids.issubset(allowed):
         return False
     if not dim_ids or metric.table_id is None:
         return True
-    reach = (await cache.join_adj(session)).get(str(metric.table_id), set()) | {str(metric.table_id)}
-    by_id = await cache.dim_by_id(session)
+    reach = (await cache.join_adj(kg)).get(str(metric.table_id), set()) | {str(metric.table_id)}
+    by_id = await cache.dim_by_id(kg)
     for did in dim_ids:
         d = by_id.get(did)
         if d is None:
@@ -497,8 +466,10 @@ async def _metric_serves_dims(session, metric: KgMetric, dim_ids: set[str],
     return True
 
 
-async def filter_metrics_for_dims(session, metrics: list[KgMetric],
-                                  dims: list[KgDimension]) -> tuple[list[KgMetric], list[KgMetric]]:
+async def filter_metrics_for_dims(kg: KgStore, rdb: AsyncSession,
+                                  metrics: list[KgMetricDTO],
+                                  dims: list[KgDimensionDTO]
+                                  ) -> tuple[list[KgMetricDTO], list[KgMetricDTO]]:
     """按已链接维度收窄指标，返回 (保留, 剔除)。
 
     两级判据：
@@ -515,15 +486,15 @@ async def filter_metrics_for_dims(session, metrics: list[KgMetric],
         return list(metrics), []
     cache = _GraphCache()
     dim_ids = {str(d.id) for d in dims}
-    strict = await _graph_has_joins(session, metrics)
-    kept: list[KgMetric] = []
-    dropped: list[KgMetric] = []
-    unreachable: list[KgMetric] = []
+    strict = await _graph_has_joins(kg, rdb, metrics)
+    kept: list[KgMetricDTO] = []
+    dropped: list[KgMetricDTO] = []
+    unreachable: list[KgMetricDTO] = []
     for m in metrics:
-        allowed = await _allowed_dim_ids(session, m, cache)
+        allowed = await _allowed_dim_ids(kg, m, cache)
         if allowed is not None and not dim_ids.issubset(allowed):
             dropped.append(m)
-        elif await _metric_serves_dims(session, m, dim_ids, cache):
+        elif await _metric_serves_dims(kg, m, dim_ids, cache):
             kept.append(m)
         else:
             unreachable.append(m)
@@ -538,48 +509,42 @@ async def filter_metrics_for_dims(session, metrics: list[KgMetric],
     return (kept, dropped) if (kept or strict) else (list(metrics), [])
 
 
-async def _graph_has_joins(session, metrics: list[KgMetric]) -> bool:
+async def _graph_has_joins(kg: KgStore, rdb: AsyncSession,
+                           metrics: list[KgMetricDTO]) -> bool:
     """这些指标所在的库是否登记过表关系（TABLE_JOIN）。
 
     用来区分「指标不适用该维度」和「图谱还没建表关系」——
     后者不该拿来当收窄依据，否则刚接入的库会被收窄成空集。
+    同数据源 scope：RDB 取指标表的 datasource_id → 同数据源全部表 id
+    → store.has_table_join_touching(scope)。
     """
-    ds_ids = {m.table_id for m in metrics if m.table_id}
-    if not ds_ids:
+    tids = {m.table_id for m in metrics if m.table_id}
+    if not tids:
         return False
-    table_ids = set((await session.execute(
-        select(MetaTable.id).where(MetaTable.id.in_(ds_ids))
-    )).scalars())
-    if not table_ids:
-        return False
-    ds_of = dict((await session.execute(
-        select(MetaTable.id, MetaTable.datasource_id).where(MetaTable.id.in_(table_ids))
+    ds_of = dict((await rdb.execute(
+        select(MetaTable.id, MetaTable.datasource_id).where(
+            MetaTable.id.in_([uuid.UUID(t) for t in tids]))
     )).all())
-    scope = (await session.execute(
+    if not ds_of:
+        return False
+    scope = (await rdb.execute(
         select(MetaTable.id).where(MetaTable.datasource_id.in_(set(ds_of.values())))
     )).scalars().all()
     if not scope:
         return False
-    return (await session.execute(
-        select(KgEdge.id).where(KgEdge.edge_type == EdgeType.TABLE_JOIN,
-                                _or_(KgEdge.src_id.in_(scope), KgEdge.dst_id.in_(scope)))
-        .limit(1)
-    )).scalar_one_or_none() is not None
+    return await kg.has_table_join_touching([str(t) for t in scope])
 
 
 # ---------- 约束校验 ----------
 
-async def check_constraints(session, metrics: list[KgMetric],
-                            dims: list[KgDimension]) -> list[Violation]:
+async def check_constraints(kg: KgStore, metrics: list[KgMetricDTO],
+                            dims: list[KgDimensionDTO]) -> list[Violation]:
     out: list[Violation] = []
     dim_names = [d.name for d in dims]
     dim_ids = {str(d.id) for d in dims}
 
     # 1) 显式禁止的维度组合（全局 + 指标级规则）
-    rules = (await session.execute(
-        select(KgValidationRule).where(KgValidationRule.enabled.is_(True),
-                                       KgValidationRule.rule_type == RuleType.FORBIDDEN_DIM_COMBO)
-    )).scalars().all()
+    rules = await kg.list_rules(enabled=True, rule_type=RuleType.FORBIDDEN_DIM_COMBO)
     for r in rules:
         if r.target_type == "metric" and r.target_id and str(r.target_id) not in {str(m.id) for m in metrics}:
             continue
@@ -588,15 +553,9 @@ async def check_constraints(session, metrics: list[KgMetric],
             sev = "block" if r.severity == RuleSeverity.BLOCK else "warn"
             out.append(Violation(sev, r.message or f"维度组合 [{'/'.join(combo)}] 禁止一起使用", "forbidden_dim_combo"))
 
-    # 2) 指标×维度 FORBIDDEN 边（一次 IN 批量查询，按指标分组，替代每指标一次查询）
+    # 2) 指标×维度 FORBIDDEN 边（store 一次 IN 批量查询，按指标分组，替代每指标一次查询）
     if metrics:
-        forbid_by_metric: dict[str, list[str]] = {}
-        for src, dst in (await session.execute(
-                select(KgEdge.src_id, KgEdge.dst_id).where(
-                    KgEdge.edge_type == EdgeType.METRIC_DIM_FORBIDDEN,
-                    KgEdge.src_type == EntityType.METRIC,
-                    KgEdge.src_id.in_([m.id for m in metrics])))).all():
-            forbid_by_metric.setdefault(str(src), []).append(str(dst))
+        forbid_by_metric = await kg.forbidden_map([str(m.id) for m in metrics])
         for m in metrics:
             for dst in forbid_by_metric.get(str(m.id), []):
                 if dst in dim_ids:
@@ -607,7 +566,7 @@ async def check_constraints(session, metrics: list[KgMetric],
     #    允许集合含「可 JOIN 的维表上的维度」，见 _allowed_dim_ids
     cache = _GraphCache()
     for m in metrics:
-        allowed = await _allowed_dim_ids(session, m, cache)
+        allowed = await _allowed_dim_ids(kg, m, cache)
         if allowed is None:
             continue
         for d in dims:
@@ -629,7 +588,7 @@ async def check_constraints(session, metrics: list[KgMetric],
     #    拦下来只会让人看不到任何结果，不如放行后由 SQL 阶段报错。
     if dims and len(metrics) > 1:
         for m in metrics:
-            if not await _metric_serves_dims(session, m, dim_ids, cache):
+            if not await _metric_serves_dims(kg, m, dim_ids, cache):
                 out.append(Violation(
                     "block",
                     f"指标「{m.name}」所在表既没有「{'/'.join(dim_names)}」维度列，"
@@ -640,8 +599,8 @@ async def check_constraints(session, metrics: list[KgMetric],
 
 # ---------- 口径上下文（注入 SQL 生成提示词） ----------
 
-async def metric_context(session, metrics: list[KgMetric], table: MetaTable | None,
-                         dims: list[KgDimension]) -> str:
+async def metric_context(kg: KgStore, rdb: AsyncSession, metrics: list[KgMetricDTO],
+                         table: MetaTable | None, dims: list[KgDimensionDTO]) -> str:
     parts: list[str] = []
     parts.append("## 指标口径（必须严格遵守，禁止编造指标）")
     for m in metrics:
@@ -658,7 +617,7 @@ async def metric_context(session, metrics: list[KgMetric], table: MetaTable | No
         parts.append(line)
 
     if table is not None:
-        cols = (await session.execute(
+        cols = (await rdb.execute(
             select(MetaColumn).where(MetaColumn.table_id == table.id)
         )).scalars().all()
         parts.append(f"\n## 目标表 {table.table_name}（{table.layer.value} 层，注释：{table.comment or '无'}）")
@@ -669,7 +628,7 @@ async def metric_context(session, metrics: list[KgMetric], table: MetaTable | No
 
     hints: list[JoinHint] = []
     if table is not None:
-        hints = await get_join_hints(session, [str(table.id)])
+        hints = await get_join_hints(kg, rdb, [str(table.id)])
 
     if dims:
         # 维度的物理落点优先级：主表 > 可 JOIN 的维表 > 其它表。
@@ -696,7 +655,7 @@ async def metric_context(session, metrics: list[KgMetric], table: MetaTable | No
     return "\n".join(parts)
 
 
-def _dim_home_column(d: KgDimension, preferred_tables: set[str],
+def _dim_home_column(d: KgDimensionDTO, preferred_tables: set[str],
                      joinable_table_names: set[str]) -> dict | None:
     """维度的物理落点：主表优先，其次可 JOIN 的维表，最后才是任意已知落点。"""
     rels = [r for r in (d.related_columns or []) if r.get("column_name")]

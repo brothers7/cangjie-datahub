@@ -110,7 +110,7 @@ async def scan_datasource(session, ds: DataSource, mode: ScanMode,
 
     # 图谱质量校验
     try:
-        issues = await run_validation(session, ds.id)
+        issues = await run_validation(get_kg(), session, str(ds.id))
         report["validation"] = issues
     except Exception as e:
         report["errors"].append(f"图谱校验失败: {e}")

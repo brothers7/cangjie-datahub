@@ -175,7 +175,7 @@ class TestSkillPathFence:
 
 class TestGovernanceNarrowing:
     @pytest.mark.neo4j   # /governance/run 的孤岛判定走 Neo4j connected_table_ids
-    async def test_viewer_run_scoped_to_accessible_datasources(self, app_client, committed):
+    async def test_viewer_run_scoped_to_accessible_datasources(self, app_client, committed, neo4j_url):
         tag = uuid.uuid4().hex[:6]
         admin = await _mk_user(committed, f"gn-adm-{tag}")
         viewer = await _mk_user(committed, f"gn-viw-{tag}", Role.VIEWER)

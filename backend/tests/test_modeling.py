@@ -82,7 +82,7 @@ class FakeCtx:
 
 class TestEtlAgentDegrade:
     @pytest.mark.neo4j   # etl_design 的源表推荐走 Neo4j（link_entities / list_metrics）
-    async def test_steps_emitted_without_llm(self, session):
+    async def test_steps_emitted_without_llm(self, session, neo4j_url):
         """LLM 不可用时子 Agent 降级，但 etl_plan/etl_draft/etl_check 步骤齐全。"""
         import uuid
         ds = DataSource(name=f"建模-{uuid.uuid4().hex[:8]}", db_type=DbType.MYSQL,

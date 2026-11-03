@@ -267,7 +267,8 @@ class KgStore:
                   " m.lock_version = m.lock_version + 1, m.updated_at = $now")
         if removes:
             query += " REMOVE " + ", ".join(f"m.`{k}`" for k in removes)
-        query += self._METRIC_EDGE_BACKFILL
+        # Cypher 要求 SET/REMOVE 与后续 MATCH 之间必须有 WITH 传递变量
+        query += " WITH m" + self._METRIC_EDGE_BACKFILL
         rows = await self._run(query, id=metric_id, props=props,
                                now=now, ev=expected_version)
         if not rows:
@@ -320,7 +321,8 @@ class KgStore:
                  " SET d += $props, d.updated_at = $now")
         if removes:
             query += " REMOVE " + ", ".join(f"d.`{k}`" for k in removes)
-        query += self._DIM_RELS_COLLECT
+        # Cypher 要求 SET/REMOVE 与后续 MATCH 之间必须有 WITH 传递变量
+        query += " WITH d" + self._DIM_RELS_COLLECT
         rows = await self._run(query, id=dim_id, props=props, now=now)
         if not rows:
             return None

@@ -88,7 +88,7 @@ class TestRouting:
 
 @pytest.mark.neo4j
 class TestTableQa:
-    async def test_context_with_matched_table(self, session):
+    async def test_context_with_matched_table(self, session, neo4j_url):
         ds = _ds()
         session.add(ds)
         await session.flush()
@@ -100,7 +100,7 @@ class TestTableQa:
         assert "gmv" in ctx and "含税GMV" in ctx
         assert "分区字段: dt" in ctx
 
-    async def test_context_overview_when_no_match(self, session):
+    async def test_context_overview_when_no_match(self, session, neo4j_url):
         ds = _ds()
         session.add(ds)
         await session.flush()
@@ -110,14 +110,14 @@ class TestTableQa:
         assert matched == []
         assert "dws_trade_daily" in ctx and "dim_channel" in ctx  # 全量清单
 
-    async def test_empty_datasource(self, session):
+    async def test_empty_datasource(self, session, neo4j_url):
         ds = _ds()
         session.add(ds)
         await session.commit()
         ctx, matched, _ = await table_qa.build_context(session, ds.id, "任意问题")
         assert ctx == "" and matched == []
 
-    async def test_answer_degrades_without_llm(self, session):
+    async def test_answer_degrades_without_llm(self, session, neo4j_url):
         """无可用 LLM（未配置）时降级为目录摘要而不是报错。"""
         ds = _ds()
         session.add(ds)
@@ -166,7 +166,7 @@ class TestEtlValidate:
         assert any("${ds}" in w for w in d.warnings)
 
     @pytest.mark.neo4j
-    async def test_etl_design_without_llm(self, session):
+    async def test_etl_design_without_llm(self, session, neo4j_url):
         """LLM 不可用时仍返回源表推荐 + 明确告警，不崩溃。"""
         ds = _ds()
         session.add(ds)

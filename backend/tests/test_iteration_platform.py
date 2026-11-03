@@ -198,7 +198,7 @@ class TestHealthAndReadyz:
         assert r.json()["status"] == "ok"
 
     @pytest.mark.neo4j   # readyz 硬依赖 Neo4j（图谱主链路），需真实可达实例
-    async def test_readyz_ok_with_degraded_qdrant(self, app_client):
+    async def test_readyz_ok_with_degraded_qdrant(self, app_client, neo4j_url):
         """DB 正常 + Neo4j 可达 + Qdrant 不可达（测试环境指向 127.0.0.1:1）→ 200 且标注 degraded。
 
         Qdrant 是可选增强组件（语义记忆/向量索引），主链路有降级路径，不可达不判 503。

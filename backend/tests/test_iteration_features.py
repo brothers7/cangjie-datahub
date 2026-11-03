@@ -521,7 +521,7 @@ class TestTaskMetadataAzkaban:
 
 @pytest.mark.neo4j   # build_context 的指标匹配走 Neo4j（match_metrics）
 class TestTableQaLineage:
-    async def test_lineage_candidates_inferred(self, session):
+    async def test_lineage_candidates_inferred(self, session, neo4j_url):
         from app.agent.skills import table_qa
 
         ds = DataSource(name=f"血缘仓-{uuid.uuid4().hex[:8]}", db_type=DbType.MYSQL,
@@ -545,7 +545,7 @@ class TestTableQaLineage:
         lineage_section = ctx.split("血缘候选", 1)[1]
         assert "dws_user_daily" not in lineage_section.split("##", 1)[0]
 
-    async def test_no_lineage_for_dim_table(self, session):
+    async def test_no_lineage_for_dim_table(self, session, neo4j_url):
         from app.agent.skills import table_qa
 
         ds = DataSource(name=f"血缘仓2-{uuid.uuid4().hex[:8]}", db_type=DbType.MYSQL,

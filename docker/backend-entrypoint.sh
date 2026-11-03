@@ -11,14 +11,13 @@ pg_url = url.replace("+asyncpg", "")
 if pg_url.startswith("postgresql"):
     for i in range(60):
         try:
-            asyncpg_connect = None
             import asyncio
             async def wait():
                 conn = await asyncpg.connect(pg_url.replace("postgresql://", "postgres://"))
                 await conn.close()
             asyncio.run(wait())
             print("[entrypoint] postgres is ready")
-            return
+            break
         except Exception as e:
             if i == 59:
                 print(f"[entrypoint] postgres not reachable: {e}")

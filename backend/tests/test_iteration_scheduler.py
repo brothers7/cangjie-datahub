@@ -211,6 +211,7 @@ class TestScanStorageInfo:
         return (await session.execute(
             select(MetaTable).where(MetaTable.datasource_id == ds.id))).scalars().one()
 
+    @pytest.mark.neo4j   # 扫描落库后会同步构建图谱（mirror/build_kg）
     async def test_create_time_and_storage_format_persisted(self, session, monkeypatch):
         """mock 连接器返回建表时间/存储格式 → MetaTable 正确落库。"""
         ct = datetime(2024, 1, 2, 3, 4, 5)
@@ -221,6 +222,7 @@ class TestScanStorageInfo:
         assert row.create_time.replace(tzinfo=None) == ct
         assert row.storage_format == "Parquet"
 
+    @pytest.mark.neo4j   # 扫描落库后会同步构建图谱（mirror/build_kg）
     async def test_unavailable_fields_stay_null(self, session, monkeypatch):
         """连接器取不到（SQLite 等方言留空）→ 两列为 NULL，不影响扫描。"""
         tm = TableMeta(schema_name="", table_name="t1",

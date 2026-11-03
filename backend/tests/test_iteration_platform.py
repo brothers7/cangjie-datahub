@@ -197,8 +197,9 @@ class TestHealthAndReadyz:
         assert r.status_code == 200
         assert r.json()["status"] == "ok"
 
+    @pytest.mark.neo4j   # readyz 硬依赖 Neo4j（图谱主链路），需真实可达实例
     async def test_readyz_ok_with_degraded_qdrant(self, app_client):
-        """DB 正常 + Qdrant 不可达（测试环境指向 127.0.0.1:1）→ 200 且标注 degraded。
+        """DB 正常 + Neo4j 可达 + Qdrant 不可达（测试环境指向 127.0.0.1:1）→ 200 且标注 degraded。
 
         Qdrant 是可选增强组件（语义记忆/向量索引），主链路有降级路径，不可达不判 503。
         """
@@ -206,8 +207,34 @@ class TestHealthAndReadyz:
         assert r.status_code == 200
         body = r.json()
         assert body["checks"]["db"] == "ok"
+        assert body["checks"]["neo4j"] == "ok"
         assert body["checks"]["qdrant"].startswith("degraded")
         assert body["status"] == "degraded"
+
+    async def test_readyz_503_when_neo4j_down(self, app_client, monkeypatch):
+        """Neo4j 不可达 → readyz 503（主链路硬失败语义，与 Qdrant 降级策略不同）。
+
+        用指向死端口的临时驱动替换全局驱动单例；monkeypatch 结束后自动还原，
+        不污染其它用例（原驱动引用完好，临时驱动在用例内关闭）。
+        """
+        from neo4j import AsyncGraphDatabase
+
+        from app.core.config import settings
+        from app.db import neo4j as neo4j_mod
+
+        bad_driver = AsyncGraphDatabase.driver(
+            "bolt://127.0.0.1:1", auth=("neo4j", "x"),
+            connection_acquisition_timeout=2.0)
+        monkeypatch.setattr(neo4j_mod, "_driver", bad_driver)
+        monkeypatch.setattr(settings, "neo4j_url", "bolt://127.0.0.1:1")
+        try:
+            r = await app_client.get("/api/readyz")
+        finally:
+            await bad_driver.close()
+        assert r.status_code == 503
+        body = r.json()
+        assert body["status"] == "error"
+        assert body["checks"]["neo4j"].startswith("error")
 
     async def test_readyz_503_when_db_down(self, app_client, monkeypatch):
         from sqlalchemy.ext.asyncio import create_async_engine

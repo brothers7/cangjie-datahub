@@ -145,7 +145,7 @@
 
 ### 4. RDB → Neo4j 迁移与回退
 
-- 一次性搬迁工具 `python -m app.kg.migrate`（`kg/migrate.py`）：`dump`（RDB kg_* 四表 → JSON，兼作切换前备份）→ `import`（UNWIND 分批 MERGE 幂等、可重跑、支持 `--dry-run`）→ `verify`（RDB 计数 vs Neo4j 计数对账，差异非零退出码非 0）。对账通过后由 Alembic 迁移删除旧四表（完整升级流程见 [deployment.md](deployment.md)「KG 迁移」）。
+- 一次性搬迁工具 `python -m app.kg.migrate`（`kg/migrate.py`）：`dump`（RDB kg_* 四表 → JSON，兼作切换前备份）→ `import`（UNWIND 分批 MERGE 幂等、可重跑、支持 `--dry-run`；导入前自动执行 `init_constraints()` 确保约束/索引，可脱离应用 bootstrap 独立使用）→ `verify`（RDB 计数 vs Neo4j 计数对账，差异非零退出码非 0）。对账通过后由 Alembic 迁移删除旧四表（完整升级流程见 [deployment.md](deployment.md)「KG 迁移」）。
 - **回退路径**：`alembic downgrade` 重建四表 + `migrate import --to-rdb`（默认从 Neo4j 全量导出写回关系表，也可用 dump 备份文件），再回滚代码镜像。
 
 ---

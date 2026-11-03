@@ -519,6 +519,7 @@ class TestTaskMetadataAzkaban:
 
 # ================= 6. 库表答疑血缘简答 =================
 
+@pytest.mark.neo4j   # build_context 的指标匹配走 Neo4j（match_metrics）
 class TestTableQaLineage:
     async def test_lineage_candidates_inferred(self, session):
         from app.agent.skills import table_qa
@@ -600,7 +601,8 @@ class TestSingleflight:
 # ================= 8. 建模规划建议一键转任务 =================
 
 class TestAdviceSuggestedTask:
-    async def test_findings_carry_suggested_task(self, app_client, committed):
+    @pytest.mark.neo4j   # /modeling/advice 的孤岛判定走 Neo4j connected_table_ids
+    async def test_findings_carry_suggested_task(self, app_client, committed, kg_store):
         admin = await _mk_user(committed, f"adv-{uuid.uuid4().hex[:6]}")
         ds = DataSource(name=f"建议仓-{uuid.uuid4().hex[:8]}", db_type=DbType.MYSQL,
                         host="127.0.0.1", port=3306, database_name="d", username="r")
@@ -611,6 +613,9 @@ class TestAdviceSuggestedTask:
         committed.add(t)
         committed._test_created.extend([ds, t])
         await committed.commit()
+        # 镜像表节点（scanner 在生产会同步）；不建 TABLE_JOIN 边 → 仍是孤岛表
+        await kg_store.mirror_table(table_id=str(t.id), table_name=t.table_name,
+                                    datasource_id=str(ds.id), layer=t.layer.value)
 
         h = await _login(app_client, admin.username)
         r = await app_client.post("/api/v1/modeling/advice", headers=h)

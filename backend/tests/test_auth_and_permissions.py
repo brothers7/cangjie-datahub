@@ -1,13 +1,13 @@
 """鉴权与数据源权限：KG 只读接口登录校验、数据源隔离、脱敏规则 CRUD。"""
 from __future__ import annotations
 
-import uuid
-
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.core.security import hash_password
-from app.db.models import (DataSource, DatasourcePermission, DbType, Role, User)
+from app.db.models import (DataSource, DatasourcePermission, DbType, MetaTable, Role,
+                           SourceKind, User)
+from app.kg.types import MetricStatus
 
 
 @pytest.fixture
@@ -53,13 +53,40 @@ class TestKgAuth:
             r = await app_client.get(path)
             assert r.status_code == 401, f"{path} 未鉴权"
 
-    async def test_kg_metrics_accessible_after_login(self, app_client, committed):
+    @pytest.mark.neo4j
+    async def test_kg_metrics_accessible_after_login(self, app_client, committed, kg_store):
         session = committed
-        await _mk_user(session, "kg_reader")
+        reader = await _mk_user(session, "kg_reader")
+        # 授权数据源的指标：登录后可见
+        ds_ok = await _mk_ds(session, "授权库")
+        t_ok = MetaTable(datasource_id=ds_ok.id, table_name="dws_ok")
+        session.add(t_ok)
+        await session.flush()
+        session._test_created.append(t_ok)
+        perm = DatasourcePermission(user_id=reader.id, datasource_id=ds_ok.id, can_query=True)
+        session.add(perm)
+        session._test_created.append(perm)
+        # 未授权数据源的指标：非 admin 不可见（权限收窄红线）
+        ds_no = await _mk_ds(session, "未授权库")
+        t_no = MetaTable(datasource_id=ds_no.id, table_name="dws_no")
+        session.add(t_no)
+        await session.flush()
+        session._test_created.append(t_no)
+        await session.commit()
+        await kg_store.create_metric({"name": "m_visible", "table_id": str(t_ok.id),
+                                      "status": MetricStatus.ACTIVE,
+                                      "source": SourceKind.MANUAL})
+        await kg_store.create_metric({"name": "m_hidden", "table_id": str(t_no.id),
+                                      "status": MetricStatus.ACTIVE,
+                                      "source": SourceKind.MANUAL})
+
         token = await _login(app_client, "kg_reader")
         r = await app_client.get("/api/v1/kg/metrics",
                                  headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200
+        names = {m["name"] for m in r.json()}
+        assert "m_visible" in names
+        assert "m_hidden" not in names   # 非 admin 只见授权数据源的指标
 
 
 class TestDatasourceIsolation:
@@ -67,7 +94,7 @@ class TestDatasourceIsolation:
 
     async def test_list_datasources_filters_by_permission(self, app_client, committed):
         session = committed
-        admin = await _mk_user(session, "ds_admin", role=Role.ADMIN)
+        await _mk_user(session, "ds_admin", role=Role.ADMIN)
         viewer = await _mk_user(session, "ds_viewer")
         ds1 = await _mk_ds(session, "库A")
         await _mk_ds(session, "库B")
@@ -96,7 +123,7 @@ class TestDatasourceIsolation:
 
     async def test_conversation_denied_without_permission(self, app_client, committed):
         session = committed
-        viewer = await _mk_user(session, "conv_viewer")
+        await _mk_user(session, "conv_viewer")
         ds = await _mk_ds(session, "受限库")
         tok = await _login(app_client, "conv_viewer")
         r = await app_client.post("/api/v1/chat/conversations",
@@ -122,7 +149,7 @@ class TestMaskingRules:
     async def test_crud_and_admin_only(self, app_client, committed):
         session = committed
         await _mk_user(session, "mask_admin", role=Role.ADMIN)
-        viewer = await _mk_user(session, "mask_viewer")
+        await _mk_user(session, "mask_viewer")
         ds = await _mk_ds(session, "脱敏库")
         admin_tok = await _login(app_client, "mask_admin")
         viewer_tok = await _login(app_client, "mask_viewer")

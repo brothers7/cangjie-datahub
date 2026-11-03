@@ -11,9 +11,10 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from app.core.security import hash_password
-from app.db.models import (AuditLog, DataSource, DatasourcePermission, DbType, DimensionType,
-                           EdgeType, EntityType, EtlTask, KgDimension, KgEdge, KgMetric,
-                           MetaTable, MetricStatus, Role, SourceKind, TableLayer, User)
+from app.db.models import (AuditLog, DataSource, DatasourcePermission, DbType, EtlTask,
+                           MetaTable, Role, SourceKind, TableLayer, User)
+from app.kg.dto import KgEdgeDTO
+from app.kg.types import DimensionType, EdgeType, EntityType, MetricStatus
 from app.services import custom_skills as cs
 
 
@@ -173,6 +174,7 @@ class TestSkillPathFence:
 # ================= 2. 治理巡检权限收窄 =================
 
 class TestGovernanceNarrowing:
+    @pytest.mark.neo4j   # /governance/run 的孤岛判定走 Neo4j connected_table_ids
     async def test_viewer_run_scoped_to_accessible_datasources(self, app_client, committed):
         tag = uuid.uuid4().hex[:6]
         admin = await _mk_user(committed, f"gn-adm-{tag}")
@@ -218,8 +220,9 @@ class TestGovernanceNarrowing:
 
 # ================= 3. KG 接口权限收窄 =================
 
+@pytest.mark.neo4j
 class TestKgNarrowing:
-    async def _seed(self, committed, tag):
+    async def _seed(self, committed, kg_store, tag):
         ds_a = await _mk_ds(committed, f"ka{tag}")
         ds_b = await _mk_ds(committed, f"kb{tag}")
         t_a = MetaTable(datasource_id=ds_a.id, table_name=f"dws_{tag}_a", layer=TableLayer.DWS)
@@ -228,40 +231,43 @@ class TestKgNarrowing:
         committed.add(t_b)
         await committed.flush()
         committed._test_created.extend([t_a, t_b])
-        m_a = KgMetric(name=f"m_{tag}_a", table_id=t_a.id, status=MetricStatus.ACTIVE,
-                       source=SourceKind.MANUAL)
-        m_b = KgMetric(name=f"m_{tag}_b", table_id=t_b.id, status=MetricStatus.ACTIVE,
-                       source=SourceKind.MANUAL)
-        committed.add(m_a)
-        committed.add(m_b)
-        dim = KgDimension(name=f"dim_{tag}", dimension_type=DimensionType.OTHER,
-                          status=MetricStatus.ACTIVE, source=SourceKind.MANUAL,
-                          related_columns=[
-                              {"table_id": str(t_a.id), "table_name": t_a.table_name,
-                               "column_name": "ca"},
-                              {"table_id": str(t_b.id), "table_name": t_b.table_name,
-                               "column_name": "cb"},
-                          ])
-        committed.add(dim)
-        await committed.flush()
-        committed._test_created.extend([m_a, m_b, dim])
-        e_a = KgEdge(src_type=EntityType.METRIC, src_id=m_a.id, dst_type=EntityType.DIMENSION,
-                     dst_id=dim.id, edge_type=EdgeType.METRIC_DIM_ALLOWED,
-                     properties={}, source=SourceKind.MANUAL)
-        e_b = KgEdge(src_type=EntityType.METRIC, src_id=m_b.id, dst_type=EntityType.DIMENSION,
-                     dst_id=dim.id, edge_type=EdgeType.METRIC_DIM_ALLOWED,
-                     properties={}, source=SourceKind.MANUAL)
-        committed.add(e_a)
-        committed.add(e_b)
-        committed._test_created.extend([e_a, e_b])
         await committed.commit()
+        # 图谱实体走 Neo4j store：指标 ×2 + 维度 ×1
+        m_a = await kg_store.create_metric({
+            "name": f"m_{tag}_a", "table_id": str(t_a.id),
+            "status": MetricStatus.ACTIVE, "source": SourceKind.MANUAL})
+        m_b = await kg_store.create_metric({
+            "name": f"m_{tag}_b", "table_id": str(t_b.id),
+            "status": MetricStatus.ACTIVE, "source": SourceKind.MANUAL})
+        dim = await kg_store.create_dimension({
+            "name": f"dim_{tag}", "dimension_type": DimensionType.OTHER,
+            "status": MetricStatus.ACTIVE, "source": SourceKind.MANUAL})
+        # 镜像表节点：DIM_ON_TABLE 落点（related_columns 的 table_id/table_name 由它回填）
+        await kg_store.mirror_table(table_id=str(t_a.id), table_name=t_a.table_name,
+                                    datasource_id=str(ds_a.id))
+        await kg_store.mirror_table(table_id=str(t_b.id), table_name=t_b.table_name,
+                                    datasource_id=str(ds_b.id))
+        # 维度落点列（原 related_columns 两条）：DIM_ON_TABLE 边，column_name 存边属性
+        for t, col in ((t_a, "ca"), (t_b, "cb")):
+            await kg_store.merge_edge(KgEdgeDTO(
+                src_type=EntityType.DIMENSION.value, src_id=dim.id,
+                dst_type=EntityType.TABLE.value, dst_id=str(t.id),
+                edge_type=EdgeType.DIM_ON_TABLE.value,
+                properties={"column_name": col}, source=SourceKind.MANUAL))
+        # 指标×维度矩阵：两条 ALLOWED 边
+        for m in (m_a, m_b):
+            await kg_store.merge_edge(KgEdgeDTO(
+                src_type=EntityType.METRIC.value, src_id=m.id,
+                dst_type=EntityType.DIMENSION.value, dst_id=dim.id,
+                edge_type=EdgeType.METRIC_DIM_ALLOWED.value,
+                properties={}, source=SourceKind.MANUAL))
         return ds_a, t_a, m_a, m_b, dim
 
-    async def test_dimensions_related_columns_filtered(self, app_client, committed):
+    async def test_dimensions_related_columns_filtered(self, app_client, committed, kg_store):
         tag = uuid.uuid4().hex[:6]
         admin = await _mk_user(committed, f"kg-adm-{tag}")
         viewer = await _mk_user(committed, f"kg-viw-{tag}", Role.VIEWER)
-        ds_a, t_a, m_a, m_b, dim = await self._seed(committed, tag)
+        ds_a, t_a, m_a, m_b, dim = await self._seed(committed, kg_store, tag)
         perm = DatasourcePermission(user_id=viewer.id, datasource_id=ds_a.id, can_query=True)
         committed.add(perm)
         committed._test_created.append(perm)
@@ -280,11 +286,11 @@ class TestKgNarrowing:
         d = next(x for x in r.json() if x["name"] == f"dim_{tag}")
         assert len(d["related_columns"]) == 2
 
-    async def test_graph_edges_scoped_in_sql(self, app_client, committed):
+    async def test_graph_edges_scoped_in_sql(self, app_client, committed, kg_store):
         tag = uuid.uuid4().hex[:6]
         admin = await _mk_user(committed, f"kg2-adm-{tag}")
         viewer = await _mk_user(committed, f"kg2-viw-{tag}", Role.VIEWER)
-        ds_a, t_a, m_a, m_b, dim = await self._seed(committed, tag)
+        ds_a, t_a, m_a, m_b, dim = await self._seed(committed, kg_store, tag)
         perm = DatasourcePermission(user_id=viewer.id, datasource_id=ds_a.id, can_query=True)
         committed.add(perm)
         committed._test_created.append(perm)

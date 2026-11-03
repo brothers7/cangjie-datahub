@@ -183,7 +183,18 @@ def _dump_row(table: str, row: dict) -> dict:
     return out
 
 
-async def cmd_dump(out_path: str) -> int:
+async def cmd_dump(out_path: str, source: str = "rdb") -> int:
+    if source == "neo4j":
+        # 迁移完成后的日常备份：直接从图库全量导出（与 import 输入同构）
+        data = await get_kg().export_graph()
+        payload = {"version": 1,
+                   "dumped_at": datetime.now(timezone.utc).isoformat(),
+                   "source": "neo4j", **data}
+        Path(out_path).write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"dump(neo4j) 完成 → {out_path}："
+              + " ".join(f"{k}={len(v)}" for k, v in data.items()))
+        return 0
     engine = get_engine()
     async with engine.connect() as conn:
         existing = set(await conn.run_sync(
@@ -423,7 +434,7 @@ async def cmd_verify() -> int:
 async def _run_cmd(args) -> int:
     try:
         if args.cmd == "dump":
-            return await cmd_dump(args.out)
+            return await cmd_dump(args.out, source=getattr(args, "source", "rdb"))
         if args.cmd == "import":
             return await cmd_import(args.in_file, args.dry_run, args.to_rdb)
         if args.cmd == "verify":
@@ -440,8 +451,10 @@ def main(argv: list[str] | None = None) -> int:
         description="KG 迁移：RDB kg_* 四表 ⇄ Neo4j（dump / import / verify / --to-rdb 回退）")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_dump = sub.add_parser("dump", help="RDB kg_* 四表 → JSON（兼作切换前备份）")
+    p_dump = sub.add_parser("dump", help="图谱导出 JSON：默认读 RDB kg_* 四表（切换前备份）；"
+                                         "--source neo4j 读图库（迁移完成后的日常备份）")
     p_dump.add_argument("--out", default="kg_dump.json", help="输出文件路径")
+    p_dump.add_argument("--source", choices=["rdb", "neo4j"], default="rdb")
 
     p_import = sub.add_parser("import", help="JSON → Neo4j（MERGE 幂等可重跑）；"
                                              "--to-rdb 为回退方向")

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -47,17 +46,22 @@ async def _mk_table(session, ds, name, layer, comment="", cols=()):
 
 
 class TestRuleEngine:
-    async def test_six_domains(self, committed):
+    @pytest.mark.neo4j
+    async def test_six_domains(self, committed, kg_store):
         ds = DataSource(name=f"治理仓-{uuid.uuid4().hex[:8]}", db_type=DbType.MYSQL,
                         host="127.0.0.1", port=3306, database_name="d", username="r")
         committed.add(ds)
         await committed.flush()
         # 元数据域：无注释表 + 敏感字段
-        await _mk_table(committed, ds, "ods_order", TableLayer.ODS, comment="订单",
-                        cols=["order_id", "buyer_phone"])
+        t1 = await _mk_table(committed, ds, "ods_order", TableLayer.ODS, comment="订单",
+                             cols=["order_id", "buyer_phone"])
         # 模型域：无注释 DWS 无任务 + 孤岛
-        await _mk_table(committed, ds, "dws_sale_daily", TableLayer.DWS, cols=["gmv"])
+        t2 = await _mk_table(committed, ds, "dws_sale_daily", TableLayer.DWS, cols=["gmv"])
         await committed.flush()
+        # 镜像表节点（scanner 在生产会同步）；不建 TABLE_JOIN 边 → dws_sale_daily 仍是孤岛
+        for t in (t1, t2):
+            await kg_store.mirror_table(table_id=str(t.id), table_name=t.table_name,
+                                        datasource_id=str(ds.id), layer=t.layer.value)
         owner = await _mk_user(committed, f"gov-{uuid.uuid4().hex[:6]}")
         # 成本域 + 调度域：SELECT * 无分区 + 无 cron
         committed.add(EtlTask(user_id=owner.id,
@@ -91,29 +95,35 @@ class TestRuleEngine:
         # block 级排最前
         assert findings[0]["level"] == "block"
 
-    async def test_sensitive_masked_not_reported(self, committed):
+    @pytest.mark.neo4j
+    async def test_sensitive_masked_not_reported(self, committed, kg_store):
         ds = DataSource(name=f"治理仓2-{uuid.uuid4().hex[:8]}", db_type=DbType.MYSQL,
                         host="127.0.0.1", port=3306, database_name="d", username="r")
         committed.add(ds)
         await committed.flush()
-        await _mk_table(committed, ds, "dwd_user", TableLayer.DWD, comment="用户",
-                        cols=["user_id", "phone"])
+        t = await _mk_table(committed, ds, "dwd_user", TableLayer.DWD, comment="用户",
+                            cols=["user_id", "phone"])
         committed.add(MaskingRule(datasource_id=ds.id, column_pattern="*phone*"))
         await committed.commit()
+        await kg_store.mirror_table(table_id=str(t.id), table_name=t.table_name,
+                                    datasource_id=str(ds.id), layer=t.layer.value)
         findings = await gov.run_rule_engine(committed, None)
         assert not any(f["title"] == "疑似敏感字段未配置脱敏" and f["object"] == "dwd_user"
                        for f in findings)
 
 
 class TestGovernanceApi:
-    async def test_run_snapshot_and_to_task(self, app_client, committed):
+    @pytest.mark.neo4j
+    async def test_run_snapshot_and_to_task(self, app_client, committed, kg_store):
         admin = await _mk_user(committed, f"gadm-{uuid.uuid4().hex[:6]}")
         ds = DataSource(name=f"治理仓3-{uuid.uuid4().hex[:8]}", db_type=DbType.MYSQL,
                         host="127.0.0.1", port=3306, database_name="d", username="r")
         committed.add(ds)
         await committed.flush()
-        await _mk_table(committed, ds, "ads_report", TableLayer.ADS)   # 有表无任务
+        t = await _mk_table(committed, ds, "ads_report", TableLayer.ADS)   # 有表无任务
         await committed.commit()
+        await kg_store.mirror_table(table_id=str(t.id), table_name=t.table_name,
+                                    datasource_id=str(ds.id), layer=t.layer.value)
         h = await _login(app_client, admin.username)
 
         # 巡检（LLM 不可用 → report 为空但规则结论完整）

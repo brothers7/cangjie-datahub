@@ -30,7 +30,7 @@ docker compose up -d --build
 - 后端 API 文档：http://localhost:9000/docs
 - 健康检查：`curl http://localhost:9000/api/readyz`（compose 已配置为 backend 的 healthcheck，frontend 等 backend healthy 后才启动）
 
-compose 启动五个服务：`postgres` / `neo4j` / `qdrant` / `backend` / `frontend`。其中只有 backend、frontend 映射宿主机端口；Neo4j 的 Bolt（7687）与 HTTP（7474）端口仅在容器网络内可达，排障用 `make neo4j-shell` 进容器内 cypher-shell。Neo4j 内存可用 `.env` 的 `NEO4J_HEAP`（默认 512m）与 `NEO4J_PAGECACHE`（默认 256m）调整（社区版资源收紧，演示/中小规模足够）。
+compose 启动五个服务：`postgres` / `neo4j` / `qdrant` / `backend` / `frontend`。映射到宿主机的端口：backend（`BACKEND_PORT`）、frontend（`FRONTEND_PORT`）、neo4j（Bolt 7687 / HTTP 7474，可用 `NEO4J_BOLT_PORT` / `NEO4J_HTTP_PORT` 覆盖——Bolt 端口供宿主机 migrate CLI 与开发调试，7474 浏览器控制台按需开启）。排障用 `make neo4j-shell` 进容器内 cypher-shell。Neo4j 内存可用 `.env` 的 `NEO4J_HEAP`（默认 512m）与 `NEO4J_PAGECACHE`（默认 256m）调整（社区版资源收紧，演示/中小规模足够）。
 
 镜像以非 root 用户运行（后端 `appuser`，前端 `nginxinc/nginx-unprivileged` 官方非 root 镜像）。
 
@@ -50,7 +50,7 @@ compose 定义了四个命名卷，**全部需要纳入备份**：
 | 卷 | 内容 | 备份建议 |
 | --- | --- | --- |
 | `pg_data` | 应用库（用户、配置、任务、审计……全部业务数据） | `docker compose exec postgres pg_dump -U data_agent data_agent > backup-$(date +%F).sql`，每日 + 异地 |
-| `neo4j_data` | 知识图谱语义本体（指标/维度/规则/JOIN 关系，Neo4j 存储） | 打包卷目录快照；叠加 KG 迁移窗口的 `migrate dump` JSON 留档（见 §5「KG 迁移」，dump 读取 RDB 旧表，仅迁移窗口内有效）。自动构建部分可由元数据重扫重建，人工登记的口径只能靠备份恢复 |
+| `neo4j_data` | 知识图谱语义本体（指标/维度/规则/JOIN 关系，Neo4j 存储） | 打包卷目录快照；叠加 `python -m app.kg.migrate dump --source neo4j` 定期导出 JSON（迁移完成后 dump 默认读的 RDB 旧表已 drop，须用 `--source neo4j`；迁移窗口内则用默认 `--source rdb` 留档，见 §5「KG 迁移」）。自动构建部分可由元数据重扫重建，人工登记的口径只能靠备份恢复 |
 | `qdrant_data` | 向量索引（语义记忆/指标召回） | 可直接打包卷目录；丢失也可由元数据重扫重建，优先级低于 pg_data |
 | `demo_data` | 演示 SQLite 库 | 一般无需备份，`make reseed-demo` 可重建 |
 
@@ -82,9 +82,47 @@ docker compose up -d
 
 - **新部署**：`upgrade head` 即可。
 
+> 注意：若老库中仍有 `kg_metrics` 等知识图谱关系表（本次升级含 KG → Neo4j 迁移），
+> **不要直接 `upgrade head`**（会 drop 旧表）——先按下文「KG 迁移」一节完成 dump → import → verify，最后再执行 `upgrade head`。
+
 过渡期 bootstrap 仍保留 `create_all` + 轻量补列（`_migrate_columns`）兜底，幂等兼容；正式迁移请走 Alembic。
 
-升级顺序建议：先备份 `pg_data` → 构建新镜像 → `up -d` → 执行迁移 → 验证 `/api/readyz`。
+升级顺序建议：先备份 `pg_data` 与 `neo4j_data` → 构建新镜像 → `up -d` → 执行迁移 → 验证 `/api/readyz`。
+
+### KG 迁移（老部署升级：关系表 → Neo4j）
+
+本次升级把知识图谱从应用库四张关系表（`kg_metrics` 等）迁到 Neo4j，**数据不会自动搬运**，按下述顺序执行：
+
+```bash
+# 1) 切换前备份（读的是 RDB 旧表，新旧版容器内均可执行）
+docker compose exec backend python -m app.kg.migrate dump --out /tmp/kg_dump.json
+docker compose cp backend:/tmp/kg_dump.json ./kg_dump.json   # 拷出宿主机留档
+
+# 2) 升级镜像并启动（compose 会拉起 neo4j 服务）
+git pull && docker compose build && docker compose up -d
+
+# 3) 灌图（MERGE 幂等，可重跑；先 --dry-run 看计划）
+docker compose exec backend python -m app.kg.migrate import --in /tmp/kg_dump.json
+
+# 4) 对账（RDB 计数 vs Neo4j 计数，有差异则退出码非 0；必须赶在 drop 旧表之前跑）
+docker compose exec backend python -m app.kg.migrate verify
+
+# 5) 对账通过后删除旧四表
+docker compose exec backend alembic -c alembic/alembic.ini upgrade head
+```
+
+也可以用 Makefile 包装：`make migrate-kg CMD="dump --out /tmp/kg_dump.json"`（输出文件在容器内，记得 `docker compose cp` 拷出）。
+
+**回退**（切回关系表存储，顺序不能反——downgrade/import 依赖新版里的迁移脚本与工具）：
+
+```bash
+# 1) 仍在新版镜像上：重建四张 kg_* 表
+docker compose exec backend alembic -c alembic/alembic.ini downgrade -1
+# 2) 数据写回关系表（不带 --in 时从 Neo4j 全量导出，切换后有新增数据也能带走）
+docker compose exec backend python -m app.kg.migrate import --to-rdb --in /tmp/kg_dump.json
+# 3) 回滚代码与镜像
+git checkout <旧版 commit> && docker compose up -d --build
+```
 
 ## 6. 回滚
 
@@ -99,4 +137,6 @@ docker compose up -d
    docker compose up -d
    ```
 
-3. 验证：`curl http://localhost:9000/api/readyz` 返回 `db: ok`，再登录界面抽查关键功能。
+3. 验证：`curl http://localhost:9000/api/readyz` 返回 `db: ok`、`neo4j: ok`，再登录界面抽查关键功能。
+
+若本次升级包含 KG → Neo4j 迁移（老部署），回滚需先按 §5「KG 迁移」的回退步骤把图谱数据写回关系表（`alembic downgrade` + `import --to-rdb`），再回滚代码镜像。

@@ -19,10 +19,11 @@
 │ backend 容器（FastAPI/uvicorn，非 root appuser，:9000）      │
 │  entrypoint：等 PG → bootstrap（建表/管理员/演示库）→ uvicorn│
 │  healthcheck：GET /api/readyz                              │
-└───────┬──────────────────────┬─────────────────────────────┘
-        ▼                      ▼
-  postgres:16-alpine     qdrant/qdrant:v1.19.2
-  （应用库，pg_data 卷）  （向量索引，qdrant_data 卷；可选，主链路可降级）
+└───────┬──────────────────────┬─────────────────────────────┐
+        ▼                      ▼                             ▼
+  postgres:16-alpine     neo4j:5.26-community          qdrant/qdrant:v1.19.2
+  （应用库，pg_data 卷）  （知识图谱，neo4j_data 卷；    （向量索引，qdrant_data 卷；
+                           问答主链路硬依赖）             可选，主链路可降级）
 
   另：demo_data 卷 —— 内置演示 SQLite 库
 ```
@@ -32,7 +33,7 @@
 ```
 ┌────────────────────────── FastAPI app（main.py）──────────────────────────┐
 │  全局异常处理 · CORS · 启动钩子（生产配置校验 / 建表兜底 / 悬挂任务回收）   │
-│  /api/healthz（liveness） · /api/readyz（readiness：DB + Qdrant 降级标注）│
+│  /api/healthz（liveness） · /api/readyz：DB + Neo4j 硬失败；Qdrant 降级     │
 └───────────────────────────────────┬────────────────────────────────────────┘
                                     ▼
 ┌─ api/ ────────────────────────────────────────────────────────────────────┐
@@ -45,7 +46,7 @@
 │ 业务服务层：  │ │ 编码代理（建模）：│ │ 知识图谱：      │ │ 调度器   │ │ LLM 网关： │
 │ governance   │ │ coding_agent     │ │ builder/merger/ │ │ 后台 tick│ │ 场景路由/  │
 │ dw_standards │ │ （工具白名单、   │ │ classifier/     │ │ 循环驱动 │ │ 重试降级/  │
-│ custom_skills│ │  步数上限）      │ │ validator       │ │          │ │ 失败告警   │
+│ custom_skills│ │  步数上限）      │ │ validator/store │ │          │ │ 失败告警   │
 │ scheduler_   │ │ router_agent     │ │                 │ │          │ │ webhook    │
 │ engine（调度  │ │ （意图路由）     │ │                 │ │          │ │            │
 │ 引擎，见 §3）│ │                  │ │                 │ │          │ │            │
@@ -55,7 +56,7 @@
 └──────┬───────┘ └────────┬─────────┘ └───────┬─────────┘ └────┬─────┘ └─────┬──────┘
        └──────────────────┴─────────┬─────────┴────────────────┴─────────────┘
                                     ▼
-┌─ db/（SQLAlchemy 异步 session + ORM 模型） ─────────────────────────────────┐
+┌─ db/（SQLAlchemy 异步 session + ORM 模型；neo4j.py 图库驱动）───────────────┐
 │  Alembic 迁移：backend/alembic/（老部署 stamp head，之后 upgrade head）     │
 ├─ connectors/（8 种数仓连接器 registry：MySQL/PG/CH/Hive/Spark/Doris/SR/SQLite）┤
 ├─ metadata/（元数据扫描 scanner、Schema 指纹 hash）                          │
@@ -66,7 +67,8 @@
 数据流要点：
 
 - **问答链路**：api → router_agent（意图）→ skill 管线（改写/召回/SQL生成/**sqlglot AST 守卫**/执行/图表），全程 SSE 推送。
-- **召回**：metadata（库表元数据）+ kg（语义图谱）+ Qdrant（向量）；Qdrant 不可达自动降级。
+- **召回**：metadata（库表元数据，RDB）+ kg（语义图谱，Neo4j 存储、经 `kg/store.py` 领域层读写）+ Qdrant（向量）；Qdrant 不可达自动降级，Neo4j 不可达则 readyz 整体 503。
+- **图谱写路径**：scanner 元数据扫描写 RDB `meta_*` 后同步 `MERGE` 镜像 `KgTable` 节点入 Neo4j；指标/维度/规则/边全部经 store 领域 API 写入（MERGE 幂等 + UNWIND 批量），上层不接触裸 Cypher。
 - **写路径双重闸门**：调度执行的 ETL SQL 需 ① 管理员审核任务 且 ② 数据源开启"允许内置调度写入"；DDL 绝不自动执行。
 
 ## 3. 调度引擎时序（内置 scheduler）

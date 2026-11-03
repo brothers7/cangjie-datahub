@@ -7,7 +7,7 @@
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `APP_ENV` ★ | `dev` | `dev` / `production`。production 下弱密钥（默认 `JWT_SECRET`、空 `SECRET_ENCRYPTION_KEY`）拒绝启动 |
+| `APP_ENV` ★ | `dev` | `dev` / `production`。production 下弱密钥（默认 `JWT_SECRET`、空 `SECRET_ENCRYPTION_KEY`、弱 `NEO4J_PASSWORD`）拒绝启动 |
 | `APP_TZ` | `Asia/Shanghai` | 应用与调度引擎使用的时区（IANA 名称）；compose 同时作为后端容器 `TZ` 传入 |
 | `UVICORN_WORKERS` | `1` | uvicorn worker 进程数（entrypoint 读取）。内置调度器为进程内单实例，调大前请确认部署形态 |
 
@@ -36,6 +36,10 @@
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
+| `NEO4J_URL` | `bolt://neo4j:7687`（本地开发 `bolt://localhost:7687`） | Neo4j Bolt 地址（知识图谱语义本体存储，问答主链路；不可达时 `/api/readyz` 整体 503） |
+| `NEO4J_USER` | `neo4j` | Neo4j 用户名（与 compose neo4j 服务 `NEO4J_AUTH` 一致） |
+| `NEO4J_PASSWORD` ★ | `neo4j_dev_pw` | Neo4j 口令；`APP_ENV=production` 下空值/弱口令（含默认值）**拒绝启动** |
+| `NEO4J_DATABASE` | 空 | Neo4j 数据库名；空 = 默认库（社区版仅支持单库） |
 | `QDRANT_URL` | `http://qdrant:6333` | Qdrant 向量库地址；不可达时主链路自动降级（`/api/readyz` 仅标注 degraded） |
 | `QDRANT_API_KEY` | 空 | Qdrant API Key（自建 Qdrant 一般留空） |
 | `TAVILY_API_KEY` | 空 | Tavily 联网检索 Key；未配置则联网检索能力自动关闭 |
@@ -76,8 +80,11 @@
 | --- | --- | --- |
 | `BACKEND_PORT` | `9000` | 宿主机 → 后端容器 9000 |
 | `FRONTEND_PORT` | `8080` | 宿主机 → 前端容器 8080（非 root nginx 镜像监听容器内 8080） |
+| `NEO4J_BOLT_PORT` | `7687` | 宿主机 → Neo4j Bolt 7687（宿主机 migrate CLI / 开发调试用） |
+| `NEO4J_HTTP_PORT` | `7474` | 宿主机 → Neo4j HTTP 7474（浏览器控制台，按需开启） |
 
 ## compose 内部固定值（不在 .env）
 
-- backend 服务环境：`APP_DB_URL`（由上面 POSTGRES_* 拼装）、`QDRANT_URL=http://qdrant:6333`、`DEMO_DB_PATH=/app/demo_data/ecom_demo.db`、`TZ=${APP_TZ}`。
+- backend 服务环境：`APP_DB_URL`（由上面 POSTGRES_* 拼装）、`NEO4J_URL=bolt://neo4j:7687`、`NEO4J_USER=neo4j`、`QDRANT_URL=http://qdrant:6333`、`DEMO_DB_PATH=/app/demo_data/ecom_demo.db`、`TZ=${APP_TZ}`。
+- Neo4j 镜像固定为 `neo4j:5.26-community`；内存经 `.env` 的 `NEO4J_HEAP`（默认 512m）/ `NEO4J_PAGECACHE`（默认 256m）调整（升级镜像在 compose 中改 tag 并回归验证）。
 - Qdrant 镜像固定为 `qdrant/qdrant:v1.19.2`（升级在 compose 中改 tag 并回归验证）。
